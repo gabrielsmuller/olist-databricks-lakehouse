@@ -125,8 +125,9 @@ is why Option A needs the loader script.
 
 - [ ] Sign in to Kaggle (a free account is required to download).
 - [ ] Open <https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce> and click
-      **Download**, then choose the zip option.
-- [ ] Create the folder `data\raw\` in the repo root and extract the zip into it.
+      **Download**. You get one zip of about 45 MB.
+- [ ] Create the folder `data\raw\` in the repo root and extract the zip into it, so
+      the CSV files sit directly inside `data\raw\`.
 - [ ] Check that these nine files are there:
 
 | File | Approx. size |
@@ -186,9 +187,25 @@ token) for the next session.
 git config user.email
 ```
 
-To keep your address private, turn on **Keep my email addresses private** under GitHub
-**Settings > Emails** and use the `...@users.noreply.github.com` address shown there.
-Changing it later does not rewrite commits already made, so decide before the first push.
+The commits already in this repository were made with that address. If you are happy
+for it to be public, skip to the next checkbox.
+
+To keep it private, turn on **Keep my email addresses private** under GitHub
+**Settings > Emails**, copy the `...@users.noreply.github.com` address shown there, and
+before the first push run these two commands in the repo root. The first sets the
+address for this repository only; the second re-stamps every existing commit with it
+(contents and messages stay the same, commit hashes change, which is harmless because
+nothing has been pushed yet).
+
+```powershell
+git config user.email "<your noreply address>"
+```
+
+```powershell
+git rebase --root --exec "git commit --amend --reset-author --no-edit"
+```
+
+Check the result with `git log --format="%h %ae %s"`.
 
 - [ ] Go to <https://github.com/new>.
 - [ ] Give it a name (for example `olist-lakehouse`), set it to **Public**, and leave
