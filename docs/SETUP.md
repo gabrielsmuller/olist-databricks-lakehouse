@@ -8,7 +8,29 @@ Click paths were checked against the Databricks and dbt documentation in Novembe
 a few steps say **"check and note"**: write what you find in the
 [results table](#what-to-report-back) at the end.
 
-Never paste a token into a file in this repository, a chat or a screenshot.
+Never paste a token into a chat, a screenshot or any file git tracks. The only file it
+may go in is `.env`, which git ignores.
+
+## Before you start
+
+- [ ] **Python 3.11** is installed: `py -3.11 --version` prints a 3.11 version.
+- [ ] **Git** is installed: `git --version` prints a version.
+- [ ] **PowerShell may run local scripts.** Activating the virtual environment and
+      loading `.env` both run a `.ps1` file. Check with `Get-ExecutionPolicy`. If it
+      prints `Restricted` or `AllSigned`, allow local scripts for your user only:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+```
+
+- [ ] **Long paths.** dbt packages and Python libraries create deeply nested folders,
+      and Windows limits paths to 260 characters by default. Keeping the repository in
+      a short path such as `D:\code\olist` avoids the problem. If you still see
+      "Filename too long" or "path not found" errors, tell git to allow long paths:
+
+```powershell
+git config --global core.longpaths true
+```
 
 ---
 
@@ -70,12 +92,30 @@ so this step is an experiment. Either outcome is fine.
 - [ ] Click **Generate new token**.
 - [ ] Enter a name, for example `dbt-local`.
 - [ ] Set a lifetime in days, for example 90.
-- [ ] If asked for a scope type, choose **BI Tools** (described as "for tools that
-      connect to Databricks SQL warehouses"). The docs do not say which scope dbt
-      needs; if `dbt debug` later fails with a permission error, come back and generate
-      one with **Other APIs** instead. **Check and note** which one worked.
+- [ ] If asked for a scope type, choose **Other APIs** (not **BI Tools**) and add these
+      three scopes:
+      - `sql`: SQL warehouses and running statements. This is what dbt uses.
+      - `files`: uploading and downloading files. Phase 2 uploads the CSVs to a volume.
+      - `unity-catalog`: catalogs, schemas, tables and volumes.
 - [ ] Click **Generate**, copy the token straight into your password manager, then
       click **Done**. It is shown only once.
+
+About the scopes. A scope limits which Databricks APIs a token may call, so a leaked
+token can do less damage. **BI Tools** is described only as "for tools that connect to
+Databricks SQL warehouses such as Tableau or Power BI"; the docs do not list what it
+includes, so it may refuse the Phase 2 file upload. The three scopes above are the
+documented ones for what this project does, but the docs do not state which scopes dbt
+itself needs, so treat them as a first attempt. If `dbt debug` (step 7) or the Phase 2
+upload fails with a permission or scope error, generate a new token with full workspace
+access instead (the `all-apis` scope; the docs describe it for the REST API but not how
+the UI labels it, so look for an option that selects no scope restriction), and revoke
+the old one. **Check and note** which scopes worked.
+
+Two things to remember:
+
+- Databricks automatically revokes tokens that have not been used for 90 days. If dbt
+  suddenly cannot authenticate after a long break, generate a new token.
+- The token's own lifetime also ends it. A new one takes a minute to make.
 
 **Check and note:** did **Access tokens** exist, and was a token created?
 
@@ -88,6 +128,7 @@ for programs: dbt sends it with every request, and you can revoke it without tou
 your own login.
 
 Docs: [personal access tokens](https://docs.databricks.com/aws/en/dev-tools/auth/pat),
+[API scopes](https://docs.databricks.com/api/workspace/api/scopes),
 [dbt-databricks connection setup](https://docs.getdbt.com/docs/core/connect-data-platform/databricks-setup).
 
 ## 5. Set the local environment variables (PowerShell)
@@ -105,17 +146,25 @@ set them.
 . .\scripts\load-env.ps1
 ```
 
+A trailing comment needs a space before the `#`. Put a value in double quotes if it
+contains a `#` or spaces.
+
 **Option B: store them in your Windows user profile, once.**
 
 Run each line with your own value in place of the angle brackets, then open a new
-terminal. Skip the token line if step 4 did not work.
+terminal.
 
 ```powershell
 [Environment]::SetEnvironmentVariable('DATABRICKS_HOST', '<server hostname>', 'User')
 [Environment]::SetEnvironmentVariable('DATABRICKS_HTTP_PATH', '<http path>', 'User')
 [Environment]::SetEnvironmentVariable('DATABRICKS_CATALOG', '<catalog name>', 'User')
-[Environment]::SetEnvironmentVariable('DATABRICKS_TOKEN', '<token>', 'User')
 ```
+
+Leave the token out of Option B. A user-level variable is written to the Windows
+registry in plain text, stays there after you close the terminal, and is handed to
+every program you start. It would also put the token in your PowerShell history. Keep
+the token in `.env` and load it per terminal as in Option A; the two options combine,
+since the loader only sets the names it finds in `.env`.
 
 Why: keeping credentials in the environment, not in files git tracks, is what makes it
 safe for this repository to be public. dbt does not read `.env` files by itself, which
@@ -163,7 +212,17 @@ py -3.11 -m venv .venv
 pip install -r requirements.txt
 ```
 
-- [ ] With the environment variables loaded (step 5), run:
+If `Activate.ps1` is refused, see the execution-policy note under
+[Before you start](#before-you-start).
+
+- [ ] Load the environment variables (step 5), then install the dbt packages. This
+      downloads `dbt_utils` into `dbt_packages/` and needs no warehouse:
+
+```powershell
+dbt deps
+```
+
+- [ ] Test the connection:
 
 ```powershell
 dbt debug
@@ -206,6 +265,16 @@ git rebase --root --exec "git commit --amend --reset-author --no-edit"
 ```
 
 Check the result with `git log --format="%h %ae %s"`.
+
+Two things the rewrite does not do:
+
+- Each commit message ends with a `Co-Authored-By:` line naming the AI assistant that
+  wrote the code. It is part of the message, so the rewrite keeps it, and GitHub shows
+  it as a co-author. Leave it or remove it as you prefer; it holds no address of yours.
+- It only fixes commits that exist now. The first command above set the address for
+  this repository, so later commits made here use it too. If you clone the repository
+  again somewhere else, run that `git config user.email` command in the new clone
+  before committing.
 
 - [ ] Go to <https://github.com/new>.
 - [ ] Give it a name (for example `olist-lakehouse`), set it to **Public**, and leave
