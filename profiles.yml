@@ -1,0 +1,48 @@
+# Connection settings for dbt. Safe to commit: every value is read from an
+# environment variable at run time, so no hostname or token is stored here.
+# The variable names are listed in .env.example; docs/SETUP.md shows how to
+# set them.
+#
+# dbt looks for profiles.yml in the current directory first, so running dbt
+# from the repo root picks this file up with no --profiles-dir flag.
+#
+# A target is one named connection. Pick one with --target; "dev" is the default.
+
+olist:
+  target: dev
+  outputs:
+
+    # Day-to-day work from your machine, authenticating with a personal
+    # access token.
+    dev:
+      type: databricks
+      host: "{{ env_var('DATABRICKS_HOST') }}"            # no https:// prefix
+      http_path: "{{ env_var('DATABRICKS_HTTP_PATH') }}"
+      token: "{{ env_var('DATABRICKS_TOKEN') }}"
+      catalog: "{{ env_var('DATABRICKS_CATALOG') }}"
+      # Only used by models with no +schema config. Every layer folder sets
+      # one, so in practice nothing should land here.
+      schema: default
+      threads: 4
+
+    # Fallback if a personal access token cannot be used: browser-based OAuth
+    # login, no token needed. Use with --target dev_oauth.
+    dev_oauth:
+      type: databricks
+      host: "{{ env_var('DATABRICKS_HOST') }}"
+      http_path: "{{ env_var('DATABRICKS_HTTP_PATH') }}"
+      auth_type: oauth
+      catalog: "{{ env_var('DATABRICKS_CATALOG') }}"
+      schema: default
+      threads: 4
+
+    # GitHub Actions. Here "schema" is a prefix (see generate_schema_name):
+    # with DBT_CI_SCHEMA=ci_pr42, models build into ci_pr42_silver, ci_pr42_gold.
+    ci:
+      type: databricks
+      host: "{{ env_var('DATABRICKS_HOST') }}"
+      http_path: "{{ env_var('DATABRICKS_HTTP_PATH') }}"
+      token: "{{ env_var('DATABRICKS_TOKEN') }}"
+      catalog: "{{ env_var('DATABRICKS_CATALOG') }}"
+      schema: "{{ env_var('DBT_CI_SCHEMA', 'ci') }}"
+      threads: 4
