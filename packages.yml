@@ -1,0 +1,6 @@
+# dbt packages are libraries of macros and tests, installed by `dbt deps`
+# into dbt_packages/ (git-ignored). package-lock.yml records the exact
+# versions resolved and is committed, like a lock file in any language.
+packages:
+  - package: dbt-labs/dbt_utils
+    version: [">=1.4.0", "<2.0.0"]
