@@ -23,6 +23,22 @@ dbt parse
 `dbt parse` needs the environment variables listed in [.env.example](.env.example) to be
 set; [docs/SETUP.md](docs/SETUP.md) explains where each value comes from.
 
+## Where things get built
+
+Every target reads the same raw tables in the `bronze` schema. What differs is where
+dbt writes:
+
+| Target | Used by | Staging and intermediate | Marts | Snapshots |
+|--------|---------|--------------------------|-------|-----------|
+| `prod` | Scheduled job | `silver` | `gold` | `snapshots` |
+| `dev` (default), `dev_oauth` | Local work | `dev_silver` | `dev_gold` | `dev_snapshots` |
+| `ci` | Pull requests | `ci_pr<n>_silver` | `ci_pr<n>_gold` | `ci_pr<n>_snapshots` |
+
+Only `prod` writes the bare medallion names; every other target, including any added
+later, gets a prefix. Local work is prefixed even though this is a one-person project,
+so that an unfinished change cannot overwrite the tables the dashboard reads. The rule
+lives in [macros/generate_schema_name.sql](macros/generate_schema_name.sql).
+
 ## Data licence
 
 The Olist dataset is published on Kaggle under CC BY-NC-SA 4.0. It is not included in

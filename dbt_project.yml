@@ -21,7 +21,8 @@ clean-targets:
 # Anything set here can still be overridden in a single model's config block.
 #
 # +schema is a *custom schema*. What it turns into in the warehouse is decided
-# by macros/generate_schema_name.sql: "silver" in dev, "<prefix>_silver" in ci.
+# by macros/generate_schema_name.sql: "silver" on the prod target only, and a
+# prefixed name everywhere else ("dev_silver" in dev, "ci_pr42_silver" in ci).
 models:
   olist:
     staging:

@@ -7,37 +7,41 @@
 # from the repo root picks this file up with no --profiles-dir flag.
 #
 # A target is one named connection. Pick one with --target; "dev" is the default.
+#
+# "schema" plays two roles (see macros/generate_schema_name.sql):
+#   - on every target except prod it is the PREFIX of the layer schemas:
+#     schema "dev" gives dev_silver, dev_gold, dev_snapshots;
+#   - it is also where a model with no +schema config would be built.
+# All targets read the same bronze source tables.
 
 olist:
   target: dev
   outputs:
 
     # Day-to-day work from your machine, authenticating with a personal
-    # access token.
+    # access token. Builds into dev_silver, dev_gold, ...
     dev:
       type: databricks
       host: "{{ env_var('DATABRICKS_HOST') }}"            # no https:// prefix
       http_path: "{{ env_var('DATABRICKS_HTTP_PATH') }}"
       token: "{{ env_var('DATABRICKS_TOKEN') }}"
       catalog: "{{ env_var('DATABRICKS_CATALOG') }}"
-      # Only used by models with no +schema config. Every layer folder sets
-      # one, so in practice nothing should land here.
-      schema: default
+      schema: dev
       threads: 4
 
     # Fallback if a personal access token cannot be used: browser-based OAuth
-    # login, no token needed. Use with --target dev_oauth.
+    # login, no token needed. Same schemas as dev. Use with --target dev_oauth.
     dev_oauth:
       type: databricks
       host: "{{ env_var('DATABRICKS_HOST') }}"
       http_path: "{{ env_var('DATABRICKS_HTTP_PATH') }}"
       auth_type: oauth
       catalog: "{{ env_var('DATABRICKS_CATALOG') }}"
-      schema: default
+      schema: dev
       threads: 4
 
-    # GitHub Actions. Here "schema" is a prefix (see generate_schema_name):
-    # with DBT_CI_SCHEMA=ci_pr42, models build into ci_pr42_silver, ci_pr42_gold.
+    # GitHub Actions. With DBT_CI_SCHEMA=ci_pr42, models build into
+    # ci_pr42_silver, ci_pr42_gold, ...
     ci:
       type: databricks
       host: "{{ env_var('DATABRICKS_HOST') }}"
@@ -45,4 +49,16 @@ olist:
       token: "{{ env_var('DATABRICKS_TOKEN') }}"
       catalog: "{{ env_var('DATABRICKS_CATALOG') }}"
       schema: "{{ env_var('DBT_CI_SCHEMA', 'ci') }}"
+      threads: 4
+
+    # The published tables: the only target that writes the bare silver, gold
+    # and snapshots schemas. Meant for the scheduled job (Phase 6); run it by
+    # hand only on purpose, with --target prod.
+    prod:
+      type: databricks
+      host: "{{ env_var('DATABRICKS_HOST') }}"
+      http_path: "{{ env_var('DATABRICKS_HTTP_PATH') }}"
+      token: "{{ env_var('DATABRICKS_TOKEN') }}"
+      catalog: "{{ env_var('DATABRICKS_CATALOG') }}"
+      schema: default
       threads: 4
