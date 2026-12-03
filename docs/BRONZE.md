@@ -187,8 +187,16 @@ and numbered change batches do. To truly redo a table, drop it and run the loade
 The changed rows are complete rows in a new file (`sellers_changes_batch_001.csv`),
 loaded with the same `COPY INTO`. Afterwards those ids have two rows in bronze, the
 original and the newer one. Which row is current is decided downstream: staging takes
-the latest `_ingested_at` per id (Phase 3), and the SCD2 snapshot records each version
-with its validity dates (Phase 5).
+the latest `_ingested_at` per id (Phase 3).
+
+How this feeds the SCD2 snapshot (Phase 5): a dbt snapshot does not read history out of
+bronze. Each time it runs it compares the current rows with what it stored last time
+and records what changed. So history appears only when a change lands *between two
+snapshot runs*. Batch 1 landed before any snapshot exists, so the first snapshot will
+simply see those sellers and products in their changed state. The order that produces
+history is: run the snapshot, apply `--batch 2`, run the snapshot again. Batch 1's
+purpose here was to prove the mechanism and to give staging a real duplicate to
+resolve.
 
 Batches are deterministic (batch 1 always changes the same 20 sellers and 30 products)
 and cumulative (batch 2 starts from the state batch 1 left). Batch 1 has been applied.

@@ -29,8 +29,10 @@ olist:
       schema: dev
       threads: 4
 
-    # Fallback if a personal access token cannot be used: browser-based OAuth
-    # login, no token needed. Same schemas as dev. Use with --target dev_oauth.
+    # Browser-based OAuth login instead of a token. Same schemas as dev. Use
+    # with --target dev_oauth. Kept as an option, but it did NOT work on Free
+    # Edition for an account that signs in with Google, and the bronze loader
+    # needs the token regardless. See docs/SETUP.md step 4.
     dev_oauth:
       type: databricks
       host: "{{ env_var('DATABRICKS_HOST') }}"
