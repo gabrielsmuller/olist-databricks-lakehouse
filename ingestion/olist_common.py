@@ -95,8 +95,9 @@ def read_csv_from_zip(zip_path: Path, csv_name: str) -> tuple[list[str], list[li
 
     Python's csv module is used, not line splitting, because review comments
     contain line breaks inside quoted fields: one record can span several
-    lines. "utf-8-sig" drops the byte-order mark some of the files start with,
-    which would otherwise become part of the first column's name.
+    lines. "utf-8-sig" drops a byte-order mark if the file starts with one (the
+    category translation file does; the other eight do not). Left in, it would
+    become part of the first column's name.
     """
     with zipfile.ZipFile(zip_path) as archive, archive.open(csv_name) as raw:
         reader = csv.reader(io.TextIOWrapper(raw, encoding="utf-8-sig", newline=""))
@@ -150,6 +151,10 @@ def sql_text(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
+class LandingFileConflict(Exception):
+    """A file with this name but different content is already in the volume."""
+
+
 class Lakehouse:
     """A thin wrapper: upload files to the landing volume, run SQL."""
 
@@ -192,11 +197,17 @@ class Lakehouse:
     # -- SQL ---------------------------------------------------------------
 
     def run(self, statement: str) -> list:
+        """Run one statement and return its rows.
+
+        Statements with nothing to return (CREATE, DROP) give an empty list on
+        a SQL warehouse, so no error is swallowed here: if fetching fails, the
+        caller sees it.
+        """
         self._cursor.execute(statement)
-        try:
-            return self._cursor.fetchall()
-        except Exception:  # statements such as CREATE return no result set
-            return []
+        return self._cursor.fetchall()
+
+    def table_exists(self, table: str) -> bool:
+        return bool(self.run(f"show tables in {self.schema} like '{table}'"))
 
     def ensure_schema_and_volume(self) -> None:
         self.run(
@@ -238,7 +249,9 @@ comment '{sql_text(source.comment)}'"""
 
         COPY INTO remembers, per target table, which files it has already
         loaded, and skips them. That is what makes a re-run safe: asking for a
-        month that is already in the table inserts nothing.
+        month that is already in the table inserts nothing. Observed on this
+        workspace: a file is recognised by its path, so new content uploaded
+        under an old name is skipped too (upload() below refuses to do that).
 
         The file list is explicit (FILES = ...) so a run loads exactly the
         months it was asked for, not whatever happens to be in the folder.
@@ -270,7 +283,11 @@ format_options (
     'encoding' = 'UTF-8'
 )"""
             )
-            inserted += int(result[0]["num_inserted_rows"]) if result else 0
+            if not result:
+                # COPY INTO always reports one row of counts. Nothing back means
+                # something is wrong; do not report it as "0 rows inserted".
+                raise RuntimeError(f"COPY INTO {source.table} returned no result row.")
+            inserted += int(result[0]["num_inserted_rows"])
         return inserted
 
     def rows_per_file(self, table: str) -> dict[str, int]:
@@ -284,20 +301,39 @@ format_options (
     # -- files -------------------------------------------------------------
 
     def upload(self, table: str, file_name: str, content: bytes) -> bool:
-        """Upload one file unless an identical-sized copy is already there.
+        """Upload one file. Returns True if bytes were sent.
 
-        Returns True if bytes were sent. Skipping is only a time saver; the
-        guarantee against duplicate rows comes from COPY INTO, not from here.
+        Three cases:
+
+        * not in the volume yet: upload it;
+        * already there with the same size: skip (a time saver only; the
+          guarantee against duplicate rows comes from COPY INTO);
+        * already there with a DIFFERENT size: stop. Overwriting would leave
+          the volume and the table disagreeing, because COPY INTO has already
+          marked that path as loaded and would not read the new content.
+
+        Files in the landing zone are therefore write-once. Changed data must
+        arrive under a new name.
         """
         from databricks.sdk.errors import NotFound
 
         path = f"{self.landing_dir(table)}/{file_name}"
         try:
-            if self._files.get_metadata(path).content_length == len(content):
-                return False
+            existing = self._files.get_metadata(path).content_length
         except NotFound:
-            pass
-        self._files.upload(path, io.BytesIO(content), overwrite=True)
+            existing = None
+        if existing == len(content):
+            return False
+        if existing is not None:
+            raise LandingFileConflict(
+                f"{table}/{file_name} is already in the landing volume with a different "
+                f"size ({existing} bytes there, {len(content)} bytes here). Landing files "
+                "are write-once: COPY INTO would not reload a replaced file. If the "
+                "source data really changed, see 'Redoing a table' in docs/BRONZE.md."
+            )
+        # overwrite=False: if another run created the file in the meantime,
+        # fail instead of replacing it.
+        self._files.upload(path, io.BytesIO(content), overwrite=False)
         return True
 
     def close(self) -> None:

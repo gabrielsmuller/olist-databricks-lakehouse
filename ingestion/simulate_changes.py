@@ -115,6 +115,19 @@ def main() -> int:
 
     try:
         lake = Lakehouse()
+
+        # Batches build on each other, so they must land in order. Check
+        # before uploading anything: applying batch 3 without batch 2 would
+        # put a state into bronze that skips a step of the history.
+        for table in changes:
+            if not lake.table_exists(table):
+                sys.exit(f"bronze.{table} does not exist yet. Run ingestion/load_bronze.py first.")
+            if args.batch > 1:
+                previous = f"{table}_changes_batch_{args.batch - 1:03d}.csv"
+                if previous not in lake.rows_per_file(table):
+                    sys.exit(f"Batch {args.batch - 1} has not been applied to bronze.{table} "
+                             f"({previous} is not loaded). Apply the batches in order.")
+
         for table, (columns, rows) in changes.items():
             # A new file name per batch: COPY INTO tracks files by name, so a
             # new batch must be a new file to be loaded.

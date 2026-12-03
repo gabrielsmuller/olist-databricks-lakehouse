@@ -19,6 +19,10 @@ model would never see new rows and source freshness would never change. Landing
 it month by month gives later phases real "new data arrived" events to handle.
 
 Safe to re-run: files already loaded are skipped (see Lakehouse.copy_into).
+
+If a run fails part-way, run the same command again before running dbt. The
+tables are loaded one after another, so a failed run can leave orders landed
+for a month whose items, payments or reviews are not there yet.
 """
 
 from __future__ import annotations
@@ -60,6 +64,8 @@ def parse_args() -> argparse.Namespace:
     for value in (args.from_month, args.through):
         if value and not MONTH_RE.match(value):
             parser.error(f"{value!r} is not a month in YYYY-MM form.")
+    if args.from_month and args.through and args.from_month > args.through:
+        parser.error(f"--from {args.from_month} is after --through {args.through}.")
     return args
 
 
@@ -72,9 +78,14 @@ def build_files(zip_path: Path, from_month: str | None, through: str | None,
     The purchase month comes from the orders file. Items, payments and reviews
     have no purchase date of their own, so each row follows its order: a review
     written in July for an order bought in May belongs to the 2018-05 slice.
-    Slicing by the parent order keeps every loaded month complete (an order
-    never arrives without its items) which is what lets relationship tests
-    hold on bronze at any cutoff.
+    Slicing by the parent order means that once a run has FINISHED, every
+    landed month is complete (no order without its items), which is what lets
+    relationship tests hold on bronze at any cutoff. It is not true while a run
+    is in progress or after one failed: the four tables are loaded by four
+    separate statements, each with its own _ingested_at.
+
+    The month is the first seven characters of order_purchase_timestamp, taken
+    as text exactly as it appears in the file. No time zone is applied.
     """
     header, orders = read_csv_from_zip(zip_path, "olist_orders_dataset.csv")
     id_col = header.index("order_id")
@@ -85,6 +96,13 @@ def build_files(zip_path: Path, from_month: str | None, through: str | None,
     bad = sorted({m for m in month_of_order.values() if not MONTH_RE.match(m)})
     if bad:
         sys.exit(f"Orders with an unreadable purchase month: {bad[:5]}")
+
+    # Refuse a window that cannot be right, instead of quietly loading
+    # everything (a --through far in the future) or nothing (a typo).
+    first, last = min(month_of_order.values()), max(month_of_order.values())
+    for label, value in (("--from", from_month), ("--through", through)):
+        if value is not None and not first <= value <= last:
+            sys.exit(f"{label} {value} is outside the data, which runs from {first} to {last}.")
 
     def wanted(month: str) -> bool:
         # YYYY-MM strings sort the same way the months do, so text comparison works.
@@ -168,6 +186,8 @@ def main() -> int:
         lake.close()
     except Exception as error:  # noqa: BLE001 - print a safe message, then fail
         print(f"Load failed. {safe_error(error)}", file=sys.stderr)
+        print("Bronze may be partly loaded. Run the same command again before running dbt.",
+              file=sys.stderr)
         return 1
 
     if problems:
