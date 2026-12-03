@@ -1,0 +1,7 @@
+# Top-level tools only, pinned. Their dependencies are resolved by pip.
+# dbt-core is pinned too, to the version dbt-databricks 1.13.1 resolved to,
+# so local runs and CI use the same dbt.
+dbt-core==1.12.7
+dbt-databricks==1.13.1
+sqlfluff==4.5.0
+sqlfluff-templater-dbt==4.5.0
