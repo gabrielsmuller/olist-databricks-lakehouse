@@ -1,0 +1,48 @@
+name: olist
+version: "0.1.0"
+config-version: 2
+
+# Which entry in profiles.yml holds the connection for this project.
+profile: olist
+
+require-dbt-version: [">=1.10.0", "<2.0.0"]
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+snapshot-paths: ["snapshots"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+
+clean-targets:
+  - target
+  - dbt_packages
+
+# Folder-level defaults. A "+" marks a config (as opposed to a subfolder name).
+# Anything set here can still be overridden in a single model's config block.
+#
+# +schema is a *custom schema*. What it turns into in the warehouse is decided
+# by macros/generate_schema_name.sql: "silver" in dev, "<prefix>_silver" in ci.
+models:
+  olist:
+    staging:
+      # One model per bronze table: rename, cast, deduplicate. Views cost
+      # nothing to rebuild and always reflect the latest bronze rows.
+      +materialized: view
+      +schema: silver
+    intermediate:
+      # Joins and business logic shared by several marts.
+      +materialized: view
+      +schema: silver
+    marts:
+      # What dashboards query: stored as Delta tables so reads are fast.
+      +materialized: table
+      +schema: gold
+
+snapshots:
+  olist:
+    +schema: snapshots
+
+seeds:
+  olist:
+    # Small reference CSVs versioned in git; they sit beside the raw tables.
+    +schema: bronze
