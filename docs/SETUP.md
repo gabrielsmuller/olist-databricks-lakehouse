@@ -63,7 +63,8 @@ Docs: [Free Edition](https://docs.databricks.com/aws/en/getting-started/free-edi
       **Create**. **Check and note** whether it worked.
 
 Use `olist` as your catalog if it was created, otherwise the workspace catalog. This
-name becomes the `DATABRICKS_CATALOG` variable in step 5.
+name becomes the `DATABRICKS_CATALOG` variable in step 5. On the workspace this project
+was built in, the workspace catalog is named `workspace`, and that is the one used.
 
 Docs: [default storage](https://docs.databricks.com/aws/en/storage/default-storage).
 
@@ -81,10 +82,11 @@ workspace, and the HTTP path identifies the warehouse inside it.
 
 Docs: [compute connection details](https://docs.databricks.com/aws/en/integrations/compute-details).
 
-## 4. Try to create a personal access token
+## 4. Create a personal access token
 
-Whether Free Edition allows personal access tokens is not stated in the documentation,
-so this step is an experiment. Either outcome is fine.
+Free Edition does allow personal access tokens (confirmed while building this project),
+and the token is the path that works: everything in this repository, dbt and the bronze
+loader alike, authenticates with it.
 
 - [ ] Click your username in the top bar, then **Settings**.
 - [ ] Click **Developer**.
@@ -93,23 +95,34 @@ so this step is an experiment. Either outcome is fine.
 - [ ] Enter a name, for example `dbt-local`.
 - [ ] Set a lifetime in days, for example 90.
 - [ ] If asked for a scope type, choose **Other APIs** (not **BI Tools**) and add these
-      three scopes:
-      - `sql`: SQL warehouses and running statements. This is what dbt uses.
-      - `files`: uploading and downloading files. Phase 2 uploads the CSVs to a volume.
-      - `unity-catalog`: catalogs, schemas, tables and volumes.
+      three scopes, each at its **read and write** level:
+      - `sql` at **Read + Restricted query + Write**: SQL warehouses and running
+        statements. dbt and the loader create schemas, tables and views with it.
+      - `files` at **Read + Write**: uploading files. The loader uploads the CSVs to a
+        volume.
+      - `unity-catalog` at **Read + Write**: catalogs, schemas, tables and volumes.
 - [ ] Click **Generate**, copy the token straight into your password manager, then
       click **Done**. It is shown only once.
 
 About the scopes. A scope limits which Databricks APIs a token may call, so a leaked
-token can do less damage. **BI Tools** is described only as "for tools that connect to
-Databricks SQL warehouses such as Tableau or Power BI"; the docs do not list what it
-includes, so it may refuse the Phase 2 file upload. The three scopes above are the
-documented ones for what this project does, but the docs do not state which scopes dbt
-itself needs, so treat them as a first attempt. If `dbt debug` (step 7) or the Phase 2
-upload fails with a permission or scope error, generate a new token with full workspace
-access instead (the `all-apis` scope; the docs describe it for the REST API but not how
-the UI labels it, so look for an option that selects no scope restriction), and revoke
-the old one. **Check and note** which scopes worked.
+token can do less damage. Each scope also has an access level, and **the level matters
+as much as the scope**. The first token made for this project had the three scopes at
+their read-only levels. `dbt debug` passed with it, because that command only runs a
+`select`, and then every write failed:
+
+| What was tried | Error returned |
+|----------------|----------------|
+| `create schema`, `create table` on the warehouse | `[OP_NOT_SUPPORTED_READ_ONLY] ... is not supported in read-only session mode` |
+| Uploading a file to a volume | `Provided access token has scope(s) [files:read] that cannot send a PUT request to this endpoint` |
+| Creating a schema through the Unity Catalog API | `Provided access token has scope(s) [unity-catalog:read] that cannot send a POST request to this endpoint` |
+
+So a passing `dbt debug` proves the token can read, not that it can build. If you see
+one of these errors, generate a new token with the write levels above, or with no scope
+restriction at all (full workspace access), put it in `.env`, and revoke the old one.
+The level names above are taken from the Databricks documentation
+([scope modifiers](https://docs.databricks.com/aws/en/dev-tools/auth/scope-modifiers));
+the labels in your workspace may differ slightly. The docs do not say which scopes the
+**BI Tools** type selects, so avoid it.
 
 Two things to remember:
 
@@ -119,9 +132,9 @@ Two things to remember:
 
 **Check and note:** did **Access tokens** exist, and was a token created?
 
-If it did not work, skip the token. Locally you will use `--target dev_oauth`, which
-opens a browser login instead (not yet confirmed on Free Edition either; you will find
-out in step 7). CI would then stay at parse and lint, as the plan allows.
+There is a `dev_oauth` target in `profiles.yml` that opens a browser login instead of
+using a token. It did **not** work for this project's owner, whose account signs in with
+Google, so do not rely on it. It also only covers dbt: the bronze loader needs the token.
 
 Why: dbt runs outside Databricks, so it has to prove who it is. A token is a password
 for programs: dbt sends it with every request, and you can revoke it without touching
@@ -175,9 +188,10 @@ is why Option A needs the loader script.
 - [ ] Sign in to Kaggle (a free account is required to download).
 - [ ] Open <https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce> and click
       **Download**. You get one zip of about 45 MB.
-- [ ] Create the folder `data\raw\` in the repo root and extract the zip into it, so
-      the CSV files sit directly inside `data\raw\`.
-- [ ] Check that these nine files are there:
+- [ ] Create the folder `data\raw\` in the repo root and put the zip in it as
+      `data\raw\archive.zip`. There is no need to extract it: the loader reads the
+      CSVs straight from the zip.
+- [ ] The zip holds these nine files:
 
 | File | Approx. size |
 |------|--------------|
@@ -192,7 +206,8 @@ is why Option A needs the loader script.
 | `product_category_name_translation.csv` | 3 KB |
 
 Why: Free Edition restricts outbound internet access, so Databricks cannot fetch the
-data itself. Phase 2 uploads these files from your machine to a Unity Catalog volume.
+data itself. The loader (step 9) uploads these files from your machine to a Unity
+Catalog volume.
 `data/` is git-ignored: the dataset is licensed CC BY-NC-SA 4.0 and does not belong in
 the repository.
 
@@ -228,15 +243,9 @@ dbt deps
 dbt debug
 ```
 
-- [ ] If you have no token, run this instead and complete the browser login:
-
-```powershell
-dbt debug --target dev_oauth
-```
-
 "All checks passed!" means dbt found the project, read the profile and reached the
-warehouse. **Check and note** the result. If it fails, copy the error text (never the
-token) for the next session.
+warehouse. It does not prove the token may write; step 9 does. **Check and note** the
+result. If it fails, copy the error text (never the token) for the next session.
 
 ## 8. Create the GitHub repository and add the remote
 
@@ -292,6 +301,20 @@ git push -u origin main
 ```
 
 Do not add any GitHub Actions secrets yet. Phase 6 does that.
+
+## 9. Load the bronze tables
+
+- [ ] With the environment variables loaded (step 5), run the loader from the repo root:
+
+```powershell
+python ingestion\load_bronze.py --through 2018-05
+```
+
+It creates the `bronze` schema and a landing volume, uploads the CSVs, loads them into
+Delta tables and checks the row counts. This is the first step that writes to the
+workspace, so it is also the real test of the token's scopes (step 4).
+[BRONZE.md](BRONZE.md) explains what it does, why the orders arrive in monthly slices,
+and how to land the remaining months later.
 
 ---
 

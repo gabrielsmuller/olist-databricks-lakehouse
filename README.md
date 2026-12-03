@@ -21,7 +21,29 @@ dbt parse
 ```
 
 `dbt parse` needs the environment variables listed in [.env.example](.env.example) to be
-set; [docs/SETUP.md](docs/SETUP.md) explains where each value comes from.
+set; [docs/SETUP.md](docs/SETUP.md) explains where each value comes from. Authentication
+is a Databricks personal access token with write access; Free Edition supports them.
+
+## Loading the raw data (bronze)
+
+```powershell
+. .\scripts\load-env.ps1
+python ingestion\load_bronze.py --through 2018-05
+dbt source freshness
+dbt test --select "source:*"
+```
+
+[ingestion/load_bronze.py](ingestion/load_bronze.py) uploads the Kaggle CSVs to a Unity
+Catalog volume and loads them into Delta tables in the `bronze` schema with `COPY INTO`,
+adding `_ingested_at` and `_source_file` to every row. Orders and the tables that hang
+off them arrive one purchase month at a time, and the last months are held back on
+purpose, so that later phases have new data to land.
+[ingestion/simulate_changes.py](ingestion/simulate_changes.py) appends synthetic changes
+to sellers and products, which gives the history-tracking snapshot something to record.
+The tables are declared to dbt as sources in
+[models/staging/_bronze__sources.yml](models/staging/_bronze__sources.yml), with tests
+and freshness checks. Design, row counts and what the raw data really looks like are in
+[docs/BRONZE.md](docs/BRONZE.md).
 
 ## Where things get built
 
