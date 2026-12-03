@@ -34,18 +34,22 @@ sources:
       # question that matters for a pipeline. The business dates inside the data
       # end in 2018 and would always look stale.
       loaded_at_field: _ingested_at
-      # New order months are meant to land about once a month. A table that has
-      # had nothing for 35 days is late (warning); after 70 days two batches
-      # are missing and `dbt source freshness` fails.
+      # New order months are meant to land about once a month, so a table that
+      # has had nothing for 35 days is late. That is a WARNING only: there is
+      # deliberately no error_after. This dataset is finite, so once the last
+      # month has landed every table goes quiet for good, and a scheduled job
+      # must not turn red just because time has passed. docs/BRONZE.md explains
+      # when the warning appears and what to do about it.
       freshness:
         warn_after: {count: 35, period: day}
-        error_after: {count: 70, period: day}
 
     tables:
       - name: orders
         description: >
           One row per order. Landed in monthly slices by purchase month
           (file orders_YYYY-MM.csv). The other order tables hang off order_id.
+        data_tests:
+          - one_load_per_source_file
         columns:
           - name: order_id
             description: Order key. Unique in the raw data.
@@ -103,8 +107,9 @@ sources:
         description: >
           One row per item in an order. Grain: (order_id, order_item_id).
           Landed with the purchase month of its order. 775 orders in the full
-          dataset have no items at all (cancelled or unavailable orders).
+          dataset have no items at all (mostly unavailable or canceled).
         data_tests:
+          - one_load_per_source_file
           - dbt_utils.unique_combination_of_columns:
               arguments:
                 combination_of_columns: [order_id, order_item_id]
@@ -149,6 +154,8 @@ sources:
               - not_null
           - name: _source_file
             description: Volume path of the CSV file this row came from.
+            data_tests:
+              - not_null
 
       - name: order_payments
         description: >
@@ -158,6 +165,7 @@ sources:
           payments straight to items multiplies rows. Aggregate to one row per
           order first.
         data_tests:
+          - one_load_per_source_file
           - dbt_utils.unique_combination_of_columns:
               arguments:
                 combination_of_columns: [order_id, payment_sequential]
@@ -190,6 +198,8 @@ sources:
               - not_null
           - name: _source_file
             description: Volume path of the CSV file this row came from.
+            data_tests:
+              - not_null
 
       - name: order_reviews
         description: >
@@ -198,6 +208,7 @@ sources:
           The only grain that holds is (review_id, order_id). Comments contain
           line breaks, which is why the loader reads the CSV in multi-line mode.
         data_tests:
+          - one_load_per_source_file
           - dbt_utils.unique_combination_of_columns:
               arguments:
                 combination_of_columns: [review_id, order_id]
@@ -235,6 +246,8 @@ sources:
               - not_null
           - name: _source_file
             description: Volume path of the CSV file this row came from.
+            data_tests:
+              - not_null
 
       - name: customers
         description: >
@@ -242,6 +255,8 @@ sources:
           customer_id is unique here but is generated per order;
           customer_unique_id identifies the person and repeats when someone
           orders again. Count people with customer_unique_id.
+        data_tests:
+          - one_load_per_source_file
         config:
           # Loaded once and never again, so "how long since the last load" only
           # grows. A freshness check here could only ever raise a false alarm.
@@ -268,6 +283,8 @@ sources:
               - not_null
           - name: _source_file
             description: Volume path of the CSV file this row came from.
+            data_tests:
+              - not_null
 
       - name: sellers
         description: >
@@ -276,7 +293,12 @@ sources:
           sellers (synthetic address changes). seller_id is therefore unique
           per source file, not per table; the latest _ingested_at is the
           current version.
+        config:
+          # Changes arrive in irregular batches, not on a schedule, so there is
+          # no "late" to measure.
+          freshness: null
         data_tests:
+          - one_load_per_source_file
           - dbt_utils.unique_combination_of_columns:
               arguments:
                 combination_of_columns: [seller_id, _source_file]
@@ -306,7 +328,10 @@ sources:
           append new versions of a few products (synthetic re-categorisation).
           product_id is unique per source file, not per table. Two column names
           keep the dataset's own typo ("lenght"); staging renames them.
+        config:
+          freshness: null   # irregular change batches; see sellers
         data_tests:
+          - one_load_per_source_file
           - dbt_utils.unique_combination_of_columns:
               arguments:
                 combination_of_columns: [product_id, _source_file]
@@ -348,7 +373,11 @@ sources:
           TRAP: this is not one row per prefix. About a million rows cover
           19,015 prefixes (up to 1,146 rows each), a quarter are exact
           duplicates, and city spellings vary. Collapse to one row per prefix
-          before joining, or the join multiplies rows.
+          before joining, or the join multiplies rows. With no key and real
+          duplicates, an accidental double load is caught only by the
+          one_load_per_source_file test.
+        data_tests:
+          - one_load_per_source_file
         config:
           freshness: null   # loaded once; see customers
         columns:
@@ -366,14 +395,20 @@ sources:
             description: Two-letter Brazilian state code.
           - name: _ingested_at
             description: When the loader wrote this row (UTC).
+            data_tests:
+              - not_null
           - name: _source_file
             description: Volume path of the CSV file this row came from.
+            data_tests:
+              - not_null
 
       - name: product_category_name_translation
         description: >
           Portuguese to English category names, loaded in full (71 rows).
           Loaded by the loader, not as a dbt seed, so it sits in bronze on
           every target.
+        data_tests:
+          - one_load_per_source_file
         config:
           freshness: null   # loaded once; see customers
         columns:
@@ -388,5 +423,9 @@ sources:
               - not_null
           - name: _ingested_at
             description: When the loader wrote this row (UTC).
+            data_tests:
+              - not_null
           - name: _source_file
             description: Volume path of the CSV file this row came from.
+            data_tests:
+              - not_null

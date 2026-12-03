@@ -42,8 +42,3 @@ models:
 snapshots:
   olist:
     +schema: snapshots
-
-seeds:
-  olist:
-    # Small reference CSVs versioned in git; they sit beside the raw tables.
-    +schema: bronze
