@@ -133,8 +133,8 @@ Two things to remember:
 **Check and note:** did **Access tokens** exist, and was a token created?
 
 There is a `dev_oauth` target in `profiles.yml` that opens a browser login instead of
-using a token. It did **not** work for this project's owner, whose account signs in with
-Google, so do not rely on it. It also only covers dbt: the bronze loader needs the token.
+using a token. It did **not** work in this project's setup, so do not rely on it. It
+also only covers dbt: the bronze loader needs the token.
 
 Why: dbt runs outside Databricks, so it has to prove who it is. A token is a password
 for programs: dbt sends it with every request, and you can revoke it without touching

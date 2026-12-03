@@ -30,8 +30,7 @@ Two goals, equally weighted:
 - dbt Core runs locally and in GitHub Actions, connecting to the SQL warehouse with
   `dbt-databricks`. Personal access tokens work on Free Edition (confirmed in Phase 2)
   and are the only authentication used; the token needs write access to SQL, files and
-  Unity Catalog (see `docs/SETUP.md` step 4). Browser OAuth did not work for the owner's
-  Google sign-in.
+  Unity Catalog (see `docs/SETUP.md` step 4). Browser OAuth did not work in this setup.
 
 ## Design decisions
 

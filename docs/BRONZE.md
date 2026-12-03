@@ -43,9 +43,14 @@ dbt source freshness
 dbt test --select "source:*"
 ```
 
-The first full run takes roughly ten to fifteen minutes on a home connection, nearly
-all of it uploading (about 100 MB in 85 files). A re-run that finds everything already
-loaded took about a minute. The SQL warehouse only works for a few seconds per table.
+Most of the time goes to uploading (about 100 MB in 85 files), so it depends on your
+connection. A re-run that found everything already loaded took 65 seconds. The SQL
+warehouse only works for a few seconds per table.
+
+**If a run fails part-way, run the same command again before running dbt.** The tables
+are loaded one after another, so a failed run can leave a month's orders in bronze
+without their items, payments or reviews. Re-running completes it; what is already
+loaded is skipped.
 
 ## How it works
 
@@ -134,9 +139,22 @@ of everything. So the loader pretends the data arrives over time:
 - **`order_items`, `order_payments` and `order_reviews` follow their order.** They have
   no purchase date of their own, so each row goes into the slice of the order it
   belongs to. A review written in July for an order placed in May is in
-  `order_reviews_2018-05.csv`. This keeps every landed month complete: an order never
-  arrives without its items, payments and reviews, so relationship tests hold on bronze
-  at any cutoff.
+  `order_reviews_2018-05.csv`. So once a run has finished, every landed month is
+  complete: no order is missing its items, payments or reviews, and relationship tests
+  hold on bronze at any cutoff. This is true only of a finished run. The four tables are
+  loaded by four separate statements, one after another, so while a run is in progress
+  (or after one failed) orders can be present without their children.
+- **The four tables of one month do not share an `_ingested_at`.** Each `COPY INTO`
+  stamps its own time, seconds or minutes apart. A model that picks up "rows that
+  arrived since my last run" must apply that filter to each table by its own
+  `_ingested_at`, and must not assume a month's items arrived at the same instant as
+  its orders.
+- **The month is plain text.** It is the first seven characters of
+  `order_purchase_timestamp` exactly as written in the CSV (`2018-05-17 10:32:11` gives
+  `2018-05`). The file gives local times with no time zone, and the loader applies
+  none. Staging should cast that column to a timestamp without shifting it; converting
+  it to another time zone would move orders placed around midnight at a month boundary
+  into a different month from the slice they were landed in.
 - **The other five tables load in full**, once: `customers`, `sellers`, `products`,
   `geolocation`, `product_category_name_translation`. They describe things, not events.
 
@@ -164,17 +182,34 @@ so there are 25 monthly slices in all: 20 loaded and 5 held back.
 
 Running the same load twice does not duplicate rows, for two independent reasons:
 
-1. `COPY INTO` skips files it has already loaded into the table (tracked by file path).
-2. The loader names files deterministically, so a re-run asks for the same paths.
+1. `COPY INTO` skips files it has already loaded into the table.
+2. The loader names files deterministically, so a re-run asks for the same files.
 
 The upload step also skips a file that is already in the volume with the same size,
 but that only saves time; it is not what protects the table.
 
-One consequence to remember: because files are tracked by path, **uploading different
-content under an existing name does not reload it**. `COPY INTO` will consider the file
-done. New data must arrive as a new file name, which is exactly what the month slices
-and numbered change batches do. To truly redo a table, drop it and run the loader again
-(dropping the table also drops its memory of loaded files).
+**Landing files are write-once.** The Databricks documentation says `COPY INTO` skips
+files already loaded but does not spell out how it recognises one. Tested on this
+workspace with a scratch table: after a file was loaded, different content uploaded
+under the same name was **not** loaded (0 rows inserted). Replacing a file would
+therefore leave the volume and the table disagreeing, silently. The loader refuses to
+do it: if a file of the same name is already in the volume with a different size, it
+stops with an error and changes nothing. New data must arrive under a new file name,
+which is what the month slices and numbered change batches do.
+
+#### Redoing a table
+
+If a source file really has to be replaced (a corrected download, say), redo that
+table from scratch:
+
+1. Drop the bronze table, for example `drop table workspace.bronze.orders`.
+2. Delete its folder in the volume (Catalog > `bronze` > `landing` in the workspace UI).
+3. Run the loader again.
+
+Dropping matters because the record of loaded files belongs to the table. In the same
+scratch test, a table that was dropped and created again loaded the file afresh, and
+so did `create or replace table`. This is observed behaviour, not a documented
+guarantee.
 
 ### Simulated changes to sellers and products
 
@@ -199,7 +234,9 @@ purpose here was to prove the mechanism and to give staging a real duplicate to
 resolve.
 
 Batches are deterministic (batch 1 always changes the same 20 sellers and 30 products)
-and cumulative (batch 2 starts from the state batch 1 left). Batch 1 has been applied.
+and cumulative (batch 2 starts from the state batch 1 left), so they must be applied in
+order: the script refuses batch N if batch N-1 is not in bronze. Batch 1 has been
+applied.
 
 **These changes are synthetic.** They never happened at Olist; they exist so the
 history-tracking code has history to track. Any analysis of seller location or product
@@ -228,7 +265,7 @@ Loaded plus held back equals the source count for each of the four tables.
 How this was checked (3 December 2026): the loader compares, for every file, the rows
 it read locally with `count(*)` for that file in bronze, and fails if any differ; all 85
 files matched. A second run of the same command, and of change batch 1, inserted 0 rows
-into every table. `dbt source freshness` passed for the six tables it checks and all 48
+into every table. `dbt source freshness` passed for the four tables it checks and all 65
 source tests passed.
 
 Orders per purchase month (the size of each slice):
@@ -319,8 +356,8 @@ null" is tested on the raw table.
 ### Other things found on the way
 
 - `orders.order_id` is unique, and `(order_id, order_item_id)` is unique in items.
-- 775 orders have no items (cancelled or unavailable orders), so an inner join from
-  orders to items drops them.
+- 775 orders have no items, so an inner join from orders to items drops them. By
+  status: 603 unavailable, 164 canceled, 5 created, 2 invoiced, 1 shipped.
 - Every item's product and seller exists; every item, payment and review points to an
   existing order. These hold at any cutoff and are tested as relationships.
 - 610 products have no category, and two categories (`pc_gamer`,
@@ -336,11 +373,28 @@ null" is tested on the raw table.
 `dbt source freshness` computes, per table, the time since `max(_ingested_at)` and
 compares it with thresholds set in the sources file:
 
-| Tables | Warn after | Error after | Why |
-|--------|-----------|-------------|-----|
-| `orders`, `order_items`, `order_payments`, `order_reviews`, `sellers`, `products` | 35 days | 70 days | New months are meant to land about monthly; 35 days means one is late, 70 means two are missing |
-| `customers`, `geolocation`, `product_category_name_translation` | off | off | Loaded once; a check could only ever raise a false alarm |
+| Tables | Check | Why |
+|--------|-------|-----|
+| `orders`, `order_items`, `order_payments`, `order_reviews` | Warn after 35 days. No error threshold | New months are meant to land about monthly; 35 days without one means a landing is late |
+| `sellers`, `products` | Off | They change only through irregular change batches, so there is no schedule to be late against |
+| `customers`, `geolocation`, `product_category_name_translation` | Off | Loaded once; a check could only ever raise a false alarm |
 
 Freshness is measured on `_ingested_at`, the load time, not on a business date. The
 order dates end in 2018 and would always look years stale; what a pipeline needs to
 know is whether a batch has landed recently.
+
+**What the warning means here.** In a real pipeline a stale source means the feed is
+broken. This dataset is a finite export that is landed by hand, so a warning means
+only "nobody has landed a month for 35 days". It will appear:
+
+- 35 days after any landing with no landing since. The first load was on 3 December
+  2026, so the four order tables start to warn on 7 January 2027 unless another month
+  lands before then.
+- For good, 35 days after the last month (2018-10) has been landed, because nothing
+  is left to land.
+
+That is why there is no error threshold: `dbt source freshness` exits successfully on
+a warning, so a scheduled job is never red purely because time has passed. The
+warning stays visible as a reminder that bronze is behind. To clear it, land the next
+month. Once everything has landed it is permanent and can be read as "this source is
+complete"; turning the check off at that point is a reasonable choice for Phase 6.
