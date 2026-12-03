@@ -3,6 +3,8 @@ name: CI
 on:
   pull_request:
     branches: [main]
+  # Lets you start a run by hand from the Actions tab.
+  workflow_dispatch:
 
 # A newer push to the same pull request cancels the run still in progress.
 concurrency:
@@ -16,16 +18,21 @@ jobs:
   check:
     name: Parse and lint
     runs-on: ubuntu-latest
+    # Stops a stuck run (for example one waiting on a network call) from
+    # using up Actions minutes.
+    timeout-minutes: 10
 
     # profiles.yml reads these with env_var(). `dbt parse` never connects to
     # the warehouse, but it does need every variable to exist, so until the
-    # real secrets are added these are placeholders, not credentials.
+    # real secrets are added these are placeholders, not credentials. The host
+    # uses the reserved .invalid domain, which can never resolve.
     env:
-      DATABRICKS_HOST: placeholder.cloud.databricks.com
+      DATABRICKS_HOST: example.invalid
       DATABRICKS_HTTP_PATH: /sql/1.0/warehouses/placeholder
       DATABRICKS_TOKEN: placeholder-not-a-secret
       DATABRICKS_CATALOG: placeholder
-      DBT_CI_SCHEMA: ci_pr${{ github.event.pull_request.number }}
+      # ci_pr42 on a pull request, ci_manual when started by hand.
+      DBT_CI_SCHEMA: ci_${{ github.event.pull_request.number && format('pr{0}', github.event.pull_request.number) || 'manual' }}
 
     steps:
       - uses: actions/checkout@v7
@@ -62,6 +69,7 @@ jobs:
       #
       # `dbt build` runs models, tests, seeds and snapshots in DAG order, into
       # schemas prefixed with DBT_CI_SCHEMA (ci_pr<number>_silver, ...).
+      # Raise timeout-minutes above when this is enabled.
       # ---------------------------------------------------------------------
       # - name: Build and test
       #   run: dbt build --target ci
