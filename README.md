@@ -45,6 +45,14 @@ The tables are declared to dbt as sources in
 and freshness checks. Design, row counts and what the raw data really looks like are in
 [docs/BRONZE.md](docs/BRONZE.md).
 
+dbt then builds the silver layer in two steps. Staging models
+([models/staging/](models/staging/)) rename, type and clean each bronze table, one model
+per table. Intermediate models ([models/intermediate/](models/intermediate/)) apply the
+rules the star schema will need: payments summed per order, one review per order, one
+row per zip prefix, one row per person, delivery measures. Every model states its grain
+and has tests that prove it. The model list, the rules and the reasons are in
+[docs/SILVER.md](docs/SILVER.md).
+
 ## Where things get built
 
 Every target reads the same raw tables in the `bronze` schema. What differs is where
