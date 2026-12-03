@@ -1,0 +1,392 @@
+version: 2
+
+# A dbt *source* declares a table that dbt did not build. Nothing here creates
+# anything in the warehouse: the bronze tables are written by
+# ingestion/load_bronze.py. Declaring them gives three things:
+#
+#   1. Models refer to them as {{ source('bronze', 'orders') }} instead of a
+#      hard-coded name, so dbt knows the dependency and draws it in the DAG.
+#   2. Tests can run against the raw data, before any model touches it.
+#   3. `dbt source freshness` can check how long ago data last arrived.
+#
+# Every source column is a STRING (see docs/BRONZE.md for why), so the tests
+# compare text: review scores are '1'..'5', not 1..5.
+#
+# The tests below assert only what is true of the raw data. Where the data
+# breaks an expectation (review_id is not unique, for example) the description
+# says so and the test checks the grain that really holds. Findings with
+# numbers are in docs/BRONZE.md.
+
+sources:
+  - name: bronze
+    description: >
+      Raw Olist e-commerce data, loaded as-is from the Kaggle CSVs by
+      ingestion/load_bronze.py. Append-only. Every table carries two extra
+      columns: _ingested_at and _source_file.
+    # No `database:` key, so dbt uses the catalog of the active target
+    # (DATABRICKS_CATALOG). The schema is fixed: every target, dev, ci or prod,
+    # reads the same bronze tables.
+    schema: bronze
+
+    config:
+      # Freshness = now minus max(loaded_at_field). _ingested_at is stamped by
+      # the loader, so this measures "when did a batch last land", which is the
+      # question that matters for a pipeline. The business dates inside the data
+      # end in 2018 and would always look stale.
+      loaded_at_field: _ingested_at
+      # New order months are meant to land about once a month. A table that has
+      # had nothing for 35 days is late (warning); after 70 days two batches
+      # are missing and `dbt source freshness` fails.
+      freshness:
+        warn_after: {count: 35, period: day}
+        error_after: {count: 70, period: day}
+
+    tables:
+      - name: orders
+        description: >
+          One row per order. Landed in monthly slices by purchase month
+          (file orders_YYYY-MM.csv). The other order tables hang off order_id.
+        columns:
+          - name: order_id
+            description: Order key. Unique in the raw data.
+            data_tests:
+              - unique
+              - not_null
+          - name: customer_id
+            description: >
+              Key to customers. Despite the name it identifies the ORDER's
+              customer record, not a person: it is different on every order.
+            data_tests:
+              - unique
+              - not_null
+              - relationships:
+                  arguments:
+                    to: source('bronze', 'customers')
+                    field: customer_id
+          - name: order_status
+            description: Where the order is in its life cycle.
+            data_tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values:
+                      - created
+                      - approved
+                      - invoiced
+                      - processing
+                      - shipped
+                      - delivered
+                      - unavailable
+                      - canceled
+          - name: order_purchase_timestamp
+            description: When the order was placed. The loader slices on its month. Never empty.
+            data_tests:
+              - not_null
+          - name: order_approved_at
+            description: When payment was approved. Empty for some orders.
+          - name: order_delivered_carrier_date
+            description: When the order was handed to the carrier. Empty until shipped.
+          - name: order_delivered_customer_date
+            description: When the customer received the order. Empty until delivered.
+          - name: order_estimated_delivery_date
+            description: Delivery date promised at purchase.
+          - name: _ingested_at
+            description: When the loader wrote this row (UTC).
+            data_tests:
+              - not_null
+          - name: _source_file
+            description: Volume path of the CSV file this row came from.
+            data_tests:
+              - not_null
+
+      - name: order_items
+        description: >
+          One row per item in an order. Grain: (order_id, order_item_id).
+          Landed with the purchase month of its order. 775 orders in the full
+          dataset have no items at all (cancelled or unavailable orders).
+        data_tests:
+          - dbt_utils.unique_combination_of_columns:
+              arguments:
+                combination_of_columns: [order_id, order_item_id]
+        columns:
+          - name: order_id
+            description: The order this item belongs to.
+            data_tests:
+              - not_null
+              - relationships:
+                  arguments:
+                    to: source('bronze', 'orders')
+                    field: order_id
+          - name: order_item_id
+            description: Position of the item within the order, starting at 1.
+            data_tests:
+              - not_null
+          - name: product_id
+            description: The product sold.
+            data_tests:
+              - not_null
+              - relationships:
+                  arguments:
+                    to: source('bronze', 'products')
+                    field: product_id
+          - name: seller_id
+            description: The seller who fulfils this item.
+            data_tests:
+              - not_null
+              - relationships:
+                  arguments:
+                    to: source('bronze', 'sellers')
+                    field: seller_id
+          - name: shipping_limit_date
+            description: Deadline for the seller to hand the item to the carrier.
+          - name: price
+            description: Item price in BRL, as text.
+          - name: freight_value
+            description: Freight charged for this item in BRL, as text.
+          - name: _ingested_at
+            description: When the loader wrote this row (UTC).
+            data_tests:
+              - not_null
+          - name: _source_file
+            description: Volume path of the CSV file this row came from.
+
+      - name: order_payments
+        description: >
+          One row per payment made for an order. Grain: (order_id,
+          payment_sequential). TRAP: an order can have several payments (a
+          voucher plus a card, for example; up to 29 in this data), so joining
+          payments straight to items multiplies rows. Aggregate to one row per
+          order first.
+        data_tests:
+          - dbt_utils.unique_combination_of_columns:
+              arguments:
+                combination_of_columns: [order_id, payment_sequential]
+        columns:
+          - name: order_id
+            description: The order paid for. NOT unique in this table.
+            data_tests:
+              - not_null
+              - relationships:
+                  arguments:
+                    to: source('bronze', 'orders')
+                    field: order_id
+          - name: payment_sequential
+            description: Number of the payment within the order, starting at 1.
+            data_tests:
+              - not_null
+          - name: payment_type
+            description: Payment method. A handful of rows carry not_defined.
+            data_tests:
+              - accepted_values:
+                  arguments:
+                    values: [credit_card, boleto, voucher, debit_card, not_defined]
+          - name: payment_installments
+            description: Number of instalments chosen.
+          - name: payment_value
+            description: Amount of this payment in BRL, as text.
+          - name: _ingested_at
+            description: When the loader wrote this row (UTC).
+            data_tests:
+              - not_null
+          - name: _source_file
+            description: Volume path of the CSV file this row came from.
+
+      - name: order_reviews
+        description: >
+          Customer reviews. TRAP: review_id is NOT unique (the same review can
+          be attached to several orders) and an order can have several reviews.
+          The only grain that holds is (review_id, order_id). Comments contain
+          line breaks, which is why the loader reads the CSV in multi-line mode.
+        data_tests:
+          - dbt_utils.unique_combination_of_columns:
+              arguments:
+                combination_of_columns: [review_id, order_id]
+        columns:
+          - name: review_id
+            description: Review identifier. Repeats across orders, so no unique test.
+            data_tests:
+              - not_null
+          - name: order_id
+            description: The order reviewed. Can repeat (several reviews per order).
+            data_tests:
+              - not_null
+              - relationships:
+                  arguments:
+                    to: source('bronze', 'orders')
+                    field: order_id
+          - name: review_score
+            description: Score from 1 (worst) to 5 (best), as text.
+            data_tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values: ["1", "2", "3", "4", "5"]
+          - name: review_comment_title
+            description: Optional title, in Portuguese.
+          - name: review_comment_message
+            description: Optional free text, in Portuguese. May contain line breaks.
+          - name: review_creation_date
+            description: When the satisfaction survey was sent.
+          - name: review_answer_timestamp
+            description: When the customer answered.
+          - name: _ingested_at
+            description: When the loader wrote this row (UTC).
+            data_tests:
+              - not_null
+          - name: _source_file
+            description: Volume path of the CSV file this row came from.
+
+      - name: customers
+        description: >
+          One row per order's customer record, loaded in full. TRAP:
+          customer_id is unique here but is generated per order;
+          customer_unique_id identifies the person and repeats when someone
+          orders again. Count people with customer_unique_id.
+        config:
+          # Loaded once and never again, so "how long since the last load" only
+          # grows. A freshness check here could only ever raise a false alarm.
+          freshness: null
+        columns:
+          - name: customer_id
+            description: Per-order customer key; what orders.customer_id points to.
+            data_tests:
+              - unique
+              - not_null
+          - name: customer_unique_id
+            description: The person. NOT unique in this table, by design.
+            data_tests:
+              - not_null
+          - name: customer_zip_code_prefix
+            description: First five digits of the zip code. Text, to keep leading zeros.
+          - name: customer_city
+            description: City name, lower case, without accents.
+          - name: customer_state
+            description: Two-letter Brazilian state code.
+          - name: _ingested_at
+            description: When the loader wrote this row (UTC).
+            data_tests:
+              - not_null
+          - name: _source_file
+            description: Volume path of the CSV file this row came from.
+
+      - name: sellers
+        description: >
+          Sellers. Append-only with history: the full file is loaded once, and
+          ingestion/simulate_changes.py later appends new versions of a few
+          sellers (synthetic address changes). seller_id is therefore unique
+          per source file, not per table; the latest _ingested_at is the
+          current version.
+        data_tests:
+          - dbt_utils.unique_combination_of_columns:
+              arguments:
+                combination_of_columns: [seller_id, _source_file]
+        columns:
+          - name: seller_id
+            description: Seller key. Repeats once a change batch has landed.
+            data_tests:
+              - not_null
+          - name: seller_zip_code_prefix
+            description: First five digits of the zip code. Text, to keep leading zeros.
+          - name: seller_city
+            description: City name.
+          - name: seller_state
+            description: Two-letter Brazilian state code.
+          - name: _ingested_at
+            description: When the loader wrote this row (UTC). Orders the versions of a seller.
+            data_tests:
+              - not_null
+          - name: _source_file
+            description: Volume path of the CSV file this row came from.
+            data_tests:
+              - not_null
+
+      - name: products
+        description: >
+          Products. Append-only with history, like sellers: change batches
+          append new versions of a few products (synthetic re-categorisation).
+          product_id is unique per source file, not per table. Two column names
+          keep the dataset's own typo ("lenght"); staging renames them.
+        data_tests:
+          - dbt_utils.unique_combination_of_columns:
+              arguments:
+                combination_of_columns: [product_id, _source_file]
+        columns:
+          - name: product_id
+            description: Product key. Repeats once a change batch has landed.
+            data_tests:
+              - not_null
+          - name: product_category_name
+            description: >
+              Category in Portuguese. Empty for 610 products, and two
+              categories have no row in the translation table.
+          - name: product_name_lenght
+            description: Length of the product name in characters (source typo kept).
+          - name: product_description_lenght
+            description: Length of the product description in characters (source typo kept).
+          - name: product_photos_qty
+            description: Number of photos published.
+          - name: product_weight_g
+            description: Weight in grams.
+          - name: product_length_cm
+            description: Package length in centimetres.
+          - name: product_height_cm
+            description: Package height in centimetres.
+          - name: product_width_cm
+            description: Package width in centimetres.
+          - name: _ingested_at
+            description: When the loader wrote this row (UTC). Orders the versions of a product.
+            data_tests:
+              - not_null
+          - name: _source_file
+            description: Volume path of the CSV file this row came from.
+            data_tests:
+              - not_null
+
+      - name: geolocation
+        description: >
+          Latitude and longitude points for zip code prefixes, loaded in full.
+          TRAP: this is not one row per prefix. About a million rows cover
+          19,015 prefixes (up to 1,146 rows each), a quarter are exact
+          duplicates, and city spellings vary. Collapse to one row per prefix
+          before joining, or the join multiplies rows.
+        config:
+          freshness: null   # loaded once; see customers
+        columns:
+          - name: geolocation_zip_code_prefix
+            description: First five digits of the zip code. NOT unique.
+            data_tests:
+              - not_null
+          - name: geolocation_lat
+            description: Latitude, as text.
+          - name: geolocation_lng
+            description: Longitude, as text.
+          - name: geolocation_city
+            description: City name; spelling and accents are inconsistent.
+          - name: geolocation_state
+            description: Two-letter Brazilian state code.
+          - name: _ingested_at
+            description: When the loader wrote this row (UTC).
+          - name: _source_file
+            description: Volume path of the CSV file this row came from.
+
+      - name: product_category_name_translation
+        description: >
+          Portuguese to English category names, loaded in full (71 rows).
+          Loaded by the loader, not as a dbt seed, so it sits in bronze on
+          every target.
+        config:
+          freshness: null   # loaded once; see customers
+        columns:
+          - name: product_category_name
+            description: Category in Portuguese, as used in products.
+            data_tests:
+              - unique
+              - not_null
+          - name: product_category_name_english
+            description: Category in English.
+            data_tests:
+              - not_null
+          - name: _ingested_at
+            description: When the loader wrote this row (UTC).
+          - name: _source_file
+            description: Volume path of the CSV file this row came from.
