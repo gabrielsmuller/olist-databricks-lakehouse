@@ -57,6 +57,11 @@ jobs:
       - name: Lint SQL
         run: sqlfluff lint models
 
+      # The ingestion scripts need a real workspace, so CI cannot run them.
+      # Compiling them still catches syntax errors.
+      - name: Check ingestion scripts compile
+        run: python -m compileall -q ingestion
+
       # ---------------------------------------------------------------------
       # PHASE 6: enable `dbt build` against the warehouse.
       #
