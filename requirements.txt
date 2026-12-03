@@ -5,3 +5,10 @@ dbt-core==1.12.7
 dbt-databricks==1.13.1
 sqlfluff==4.5.0
 sqlfluff-templater-dbt==4.5.0
+
+# Used directly by the scripts in ingestion/. dbt-databricks installs both
+# anyway; they are listed (at the versions it resolved to) because the loader
+# imports them itself: the SDK uploads files to a volume, the SQL connector
+# runs COPY INTO on the warehouse.
+databricks-sdk==0.157.0
+databricks-sql-connector==4.9.0

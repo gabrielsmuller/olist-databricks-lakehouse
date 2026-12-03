@@ -28,9 +28,9 @@ Two goals, equally weighted:
 - At most five concurrent job tasks. Outbound internet is limited to a short allowlist,
   so data arrives by upload to a Unity Catalog volume, not by download inside Databricks.
 - dbt Core runs locally and in GitHub Actions, connecting to the SQL warehouse with
-  `dbt-databricks`. Whether a personal access token can be created on Free Edition is
-  **not yet confirmed**; Phase 0 checks it. Fallback: OAuth locally, and CI limited to
-  `dbt parse` plus SQL linting.
+  `dbt-databricks`. Personal access tokens work on Free Edition (confirmed in Phase 2)
+  and are the only authentication used; the token needs write access to SQL, files and
+  Unity Catalog (see `docs/SETUP.md` step 4). Browser OAuth did not work in this setup.
 
 ## Design decisions
 
