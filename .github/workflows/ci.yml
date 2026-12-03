@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+# A newer push to the same pull request cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Parse and lint
+    runs-on: ubuntu-latest
+
+    # profiles.yml reads these with env_var(). `dbt parse` never connects to
+    # the warehouse, but it does need every variable to exist, so until the
+    # real secrets are added these are placeholders, not credentials.
+    env:
+      DATABRICKS_HOST: placeholder.cloud.databricks.com
+      DATABRICKS_HTTP_PATH: /sql/1.0/warehouses/placeholder
+      DATABRICKS_TOKEN: placeholder-not-a-secret
+      DATABRICKS_CATALOG: placeholder
+      DBT_CI_SCHEMA: ci_pr${{ github.event.pull_request.number }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install dbt packages
+        run: dbt deps
+
+      # Reads every .sql and .yml file, resolves ref() and source(), and builds
+      # the DAG. Catches broken references, bad YAML and unknown configs
+      # without running any SQL.
+      - name: Parse project
+        run: dbt parse --target ci
+
+      - name: Lint SQL
+        run: sqlfluff lint models
+
+      # ---------------------------------------------------------------------
+      # PHASE 6: enable `dbt build` against the warehouse.
+      #
+      # Before uncommenting:
+      #   1. Add repository secrets DATABRICKS_HOST, DATABRICKS_HTTP_PATH,
+      #      DATABRICKS_TOKEN and DATABRICKS_CATALOG
+      #      (Settings > Secrets and variables > Actions).
+      #   2. In the env block above, replace each placeholder with
+      #      ${{ secrets.NAME }}.
+      #
+      # `dbt build` runs models, tests, seeds and snapshots in DAG order, into
+      # schemas prefixed with DBT_CI_SCHEMA (ci_pr<number>_silver, ...).
+      # ---------------------------------------------------------------------
+      # - name: Build and test
+      #   run: dbt build --target ci
