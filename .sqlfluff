@@ -1,0 +1,41 @@
+[sqlfluff]
+# Models are Jinja templates, not plain SQL, so sqlfluff must render them first.
+#
+# The "jinja" templater does that offline: with apply_dbt_builtins it swaps
+# ref(), source() and config() for stand-ins, and it reads this project's own
+# macros from macros/. It needs no warehouse, so it runs anywhere, including CI
+# before any secrets exist.
+#
+# The "dbt" templater (sqlfluff-templater-dbt, already in requirements.txt) is
+# more exact because it asks dbt to compile each model, but with dbt-databricks
+# compiling opens a warehouse connection. Phase 6 can switch to it once CI has
+# credentials: set templater = dbt and add
+#   [sqlfluff:templater:dbt]
+#   project_dir = .
+#   profiles_dir = .
+templater = jinja
+dialect = databricks
+max_line_length = 100
+
+[sqlfluff:templater:jinja]
+apply_dbt_builtins = True
+load_macros_from_path = macros
+
+[sqlfluff:indentation]
+tab_space_size = 4
+
+# House style: lowercase everything, as in the dbt style guide.
+[sqlfluff:rules:capitalisation.keywords]
+capitalisation_policy = lower
+
+[sqlfluff:rules:capitalisation.identifiers]
+extended_capitalisation_policy = lower
+
+[sqlfluff:rules:capitalisation.functions]
+extended_capitalisation_policy = lower
+
+[sqlfluff:rules:capitalisation.literals]
+capitalisation_policy = lower
+
+[sqlfluff:rules:capitalisation.types]
+extended_capitalisation_policy = lower
