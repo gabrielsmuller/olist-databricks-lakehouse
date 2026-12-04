@@ -273,9 +273,21 @@ models:
                 # compare as numbers; by default the values are quoted as text
                 quote: false
       - name: review_comment_title
-        description: Optional title, in Portuguese. Trimmed; null when empty.
+        description: Optional title, in Portuguese. Whitespace removed from both ends; null when empty.
       - name: review_comment_message
-        description: Optional free text, in Portuguese. Trimmed; null when empty. May contain line breaks.
+        description: >
+          Optional free text, in Portuguese. Whitespace removed from both
+          ends (line breaks too); null when nothing is left. May contain line
+          breaks inside.
+        data_tests:
+          # The clean-up really ran: no whitespace of any kind at either end,
+          # and no empty string. (\\s in a SQL string is the regex \s.)
+          - dbt_utils.expression_is_true:
+              arguments:
+                expression: >-
+                  not rlike '^\\s|\\s$|^$'
+              config:
+                where: "review_comment_message is not null"
       - name: review_sent_date
         description: Day the satisfaction survey was sent (review_creation_date in the source).
         data_tests:

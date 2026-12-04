@@ -8,8 +8,10 @@
 -- group) orders placed near midnight in a different day or month.
 -- timestamp_ntz stores exactly what the file says and cannot shift.
 --
--- cast() is strict on a SQL warehouse (ANSI mode): a malformed value fails
--- the query instead of silently becoming null, which is what we want here.
+-- cast() is strict on a SQL warehouse (ANSI mode): a malformed value raises
+-- an error instead of silently becoming null, which is what we want here.
+-- Because this model is a view, the error appears when something READS the
+-- column (a test, or a table built on top), not when the view is created.
 
 with source as (
 

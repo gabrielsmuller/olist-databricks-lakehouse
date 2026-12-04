@@ -17,7 +17,7 @@
 --
 -- 3. City and state = the most frequent (city, state) pair among the
 --    prefix's points, chosen as a pair so that they always belong together.
---    Ties (174 prefixes) go to the alphabetically first pair, only so that
+--    Ties go to the alphabetically first pair, only so that
 --    the answer is the same on every run.
 --
 -- Materialized as a table (unlike the other intermediate models): the data

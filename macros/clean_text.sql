@@ -3,7 +3,7 @@
     anything reaches the warehouse, so they cost nothing at run time. Open
     target/compiled/ after a run to see the SQL a model really became.
 
-    These two keep text normalisation identical in every staging model. If the
+    These three keep text normalisation identical in every staging model. If the
     rule lived in each model as copy-pasted SQL, two models would sooner or
     later clean the same city name in two different ways and stop joining.
 #}
@@ -24,6 +24,19 @@
 #}
 {% macro clean_text(column) -%}
     nullif(lower(trim(regexp_replace({{ column }}, '\\s+', ' '))), '')
+{%- endmacro %}
+
+{#
+    trim_whitespace: remove whitespace of ANY kind from both ends, and turn an
+    empty result into null. Case and everything inside the text are kept.
+
+    For free text such as review comments. SQL's trim() removes spaces only,
+    and 1,374 review comments end in a line break, which trim() would leave
+    in place. The regex means "whitespace at the start, or whitespace at the
+    end"; \s covers spaces, tabs and line breaks.
+#}
+{% macro trim_whitespace(column) -%}
+    nullif(regexp_replace({{ column }}, '^\\s+|\\s+$', ''), '')
 {%- endmacro %}
 
 {#

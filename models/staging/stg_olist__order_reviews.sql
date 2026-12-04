@@ -22,10 +22,11 @@ renamed as (
         cast(review_score as int) as review_score,
 
         -- Free text keeps its case and inner line breaks (it is content, not
-        -- a code), but is trimmed, and a comment that is only whitespace
-        -- becomes null so that "no comment" has one representation.
-        nullif(trim(review_comment_title), '') as review_comment_title,
-        nullif(trim(review_comment_message), '') as review_comment_message,
+        -- a code). Whitespace at either end is removed, line breaks
+        -- included, and a comment that is only whitespace becomes null so
+        -- that "no comment" has one representation.
+        {{ trim_whitespace('review_comment_title') }} as review_comment_title,
+        {{ trim_whitespace('review_comment_message') }} as review_comment_message,
 
         -- when the survey was sent: a day (the source time is always 00:00
         -- or 01:00), so it is a date

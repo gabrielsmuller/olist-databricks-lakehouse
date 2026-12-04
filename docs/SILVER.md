@@ -72,18 +72,22 @@ geolocation lookup), or the missing rows silently disappear from the result.
   landed in.
 - **Money is `decimal(10, 2)`**, not `double`. Decimals add up exactly, so totals in
   silver match bronze to the cent (see the reconciliation below).
-- **Casts are strict.** A malformed value fails the build; it does not become a null.
+- **Casts are strict.** A malformed value raises an error; it does not become a null.
+  Staging models are views, so the error appears when a test or a downstream table
+  reads the column, not when the view is created.
 - `_ingested_at` stays a normal UTC `timestamp`: it is a real instant, set by the loader.
 
 ### Text
 
-Two macros in [macros/clean_text.sql](../macros/clean_text.sql) keep the rules identical
+Three macros in [macros/clean_text.sql](../macros/clean_text.sql) keep the rules identical
 everywhere:
 
 - `clean_text`: trim, collapse repeated whitespace, lower-case, empty to null.
 - `strip_accents`: `são paulo` becomes `sao paulo`, so spellings can be matched.
+- `trim_whitespace`: for free text (review comments). Removes whitespace at both ends,
+  line breaks included, which SQL `trim()` would leave; keeps case and content.
 
-Applied to city names and category names. State codes are trimmed and upper-cased. Ids
+The first two are applied to city names and category names. State codes are trimmed and upper-cased. Ids
 and zip prefixes are left exactly as they are: they were checked to be clean, and a zip
 prefix must stay text so that `01037` keeps its zero (tested with a five-digit pattern).
 
@@ -147,7 +151,7 @@ per-type columns are the full picture.
   -28.6, which includes Fernando de Noronha). 31 points fall outside. Four prefixes have
   no point inside and keep their row with a **null position**.
 - **City and state: the most frequent pair** among the prefix's points, chosen together
-  so they match; ties (174 prefixes) go to the alphabetically first.
+  so they match; ties go to the alphabetically first.
 
 ### Delivery measures
 
@@ -193,7 +197,7 @@ out.
 
 ## Tests
 
-207 tests on 16 models. Each model's first tests state its grain (`unique` and
+208 tests on 16 models. Each model's first tests state its grain (`unique` and
 `not_null` on the key). The four traps in the plan, and where each is tested:
 
 | Trap | Test |
