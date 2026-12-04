@@ -60,7 +60,7 @@ models:
       #                ephemeral model cannot be queried to debug it or to
       #                reconcile its numbers, and it is no cheaper than a
       #                view: the query still runs inside every consumer.
-      #   incremental  Phase 5; only worth its complexity on the big fact.
+      #   incremental  Phase 5b; only worth its complexity on the big fact.
       +materialized: view
       +schema: silver
     marts:
@@ -77,11 +77,26 @@ models:
       #
       # The cost is that a table is only as fresh as the last `dbt build`,
       # and each build rewrites it in full. At 90k rows that takes seconds.
-      # Phase 5 turns the fact into an incremental model, which adds only the
+      # Phase 5b turns the fact into an incremental model, which adds only the
       # new rows; that is worth its complexity on the one table that grows.
       +materialized: table
       +schema: gold
 
+# Seeds: CSV files in seeds/, loaded as tables (see seeds/_seeds.yml). They
+# sit in the silver schema, next to the models that read them. Without a
+# +schema a seed would land in the target's own schema: "dev" on dev, and
+# "default" on prod.
+seeds:
+  olist:
+    +schema: silver
+
+# Snapshots (see snapshots/_snapshots.yml). +schema goes through
+# macros/generate_schema_name.sql like any model's, so each target keeps its
+# own snapshot tables: dev_snapshots on dev, ci_pr42_snapshots in CI, and the
+# bare "snapshots" on prod only. That matters more here than for models: a
+# snapshot table is the one object dbt does NOT rebuild from scratch. It
+# accumulates what each run observed, so two targets writing the same table
+# would mix their observations.
 snapshots:
   olist:
     +schema: snapshots

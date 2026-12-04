@@ -1,0 +1,66 @@
+version: 2
+
+# A SEED is a small CSV file kept in the repository and loaded into the
+# warehouse as a table by `dbt seed` (or by `dbt build`, in DAG order, before
+# the models that ref() it). Seeds are for reference data that people decide
+# and that changes rarely: a list of country codes, a mapping, or, here, the
+# business date of each change batch. A seed is version-controlled like
+# code, so a change to it is reviewed in a pull request. Seeds are not for
+# loading real data: that is what the bronze loader is for.
+#
+# Where it is built: the schema is set in dbt_project.yml (silver, so
+# dev_silver on the dev target), next to the models that read it.
+
+seeds:
+  - name: change_batches
+    description: >
+      One row per change batch applied to bronze by
+      ingestion/simulate_changes.py: the date on which the batch's changes
+      take effect in the business (a seller's move, a product's new
+      category).
+
+      WHY IT EXISTS. Bronze records WHEN A ROW ARRIVED (_ingested_at, in
+      2026), not when the change happened in the real world. The sales are
+      from 2016 to 2018, so a version dated by its arrival would start years
+      after the last sale and no sale would ever fall under it. A type 2
+      dimension needs the EFFECTIVE date, and the source does not carry one
+      (the changes are synthetic), so it is decided here.
+
+      THE RULE FOR CHOOSING A DATE. A batch is dated on the first day of the
+      month after the latest purchase month landed in bronze when the batch
+      is applied. Batch 1 was applied when orders through 2018-05 were
+      landed, so it takes effect on 2018-06-01. That way a change never
+      reaches back into sales that are already in the fact table, and an
+      incremental fact (Phase 5b) never has to re-key rows it has loaded.
+      A date earlier than landed sales is a BACK-DATED change: it is legal,
+      but the fact then needs `dbt build --full-refresh`, because old fact
+      rows would still point at the version that was valid before.
+
+      ADDING A BATCH. Apply it to bronze, add its row here, and build. A
+      batch file in bronze with no row here fails
+      tests/change_batches__match_bronze_batches.sql (and a relationships
+      test on each staging version model), so it cannot be forgotten
+      silently. The same test fails on a row here for a batch that was
+      never applied.
+    config:
+      column_types:
+        batch_number: int
+        effective_date: date
+    columns:
+      - name: batch_number
+        description: >
+          The batch, as in the landing file name
+          (sellers_changes_batch_001.csv is batch 1). The first load of a
+          table is batch 0 and has no row here: an id's first version is
+          valid from the beginning of time (macros/scd2_dates.sql).
+        data_tests:
+          - unique
+          - not_null
+      - name: effective_date
+        description: >
+          First day on which the batch's versions are valid. A sale on this
+          date already belongs to the new version. Must be later than the
+          previous batch's date
+          (tests/change_batches__effective_dates_increase.sql).
+        data_tests:
+          - not_null

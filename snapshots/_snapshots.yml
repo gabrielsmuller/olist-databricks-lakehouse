@@ -1,0 +1,152 @@
+version: 2
+
+# SNAPSHOTS: dbt's built-in way to keep history (a type 2 table) of a source
+# that only shows its current state.
+#
+# HOW A SNAPSHOT WORKS. `dbt snapshot` (or `dbt build`) reads the relation
+# below, which holds one row per id, and compares it with the snapshot table
+# it built on earlier runs:
+#
+#   first run     every row is copied in, with dbt_valid_from set and
+#                 dbt_valid_to null ("still valid")
+#   later runs    for each id whose row CHANGED since the last run, dbt
+#                 closes the old row (sets its dbt_valid_to) and inserts the
+#                 new one. Unchanged ids are left alone.
+#
+# dbt adds four columns: dbt_valid_from, dbt_valid_to, dbt_scd_id (a hash
+# that identifies the version) and dbt_updated_at. Unlike a model, a
+# snapshot table is never rebuilt: it only grows. Drop it and the history it
+# observed is gone, because the source no longer has the old values.
+#
+# TWO STRATEGIES decide what "changed" means:
+#
+#   timestamp   the source has an "updated at" column; a row changed when
+#               that column is newer than the one the snapshot holds.
+#               dbt_valid_from is the updated-at value itself.
+#   check       no such column: dbt compares a list of columns (or all) and
+#               dates the change by the time the snapshot RAN.
+#
+# The timestamp strategy is used here, on _ingested_at. Bronze stamps every
+# row with its load time and a changed seller arrives as a NEW row, so the
+# current row's _ingested_at moves exactly when a new version lands. That
+# is cheaper than comparing columns, cannot miss a column added later, and
+# makes dbt_valid_from a value that comes from the data (the bronze load
+# time) instead of from the clock of whichever run noticed the change.
+#
+# WHY THE DIMENSIONS ARE NOT BUILT ON THESE SNAPSHOTS. This is the
+# conventional technique, and where the source really is "current state
+# only" (an application database whose rows are updated in place) it is the
+# only way to get history at all. Two things make it the wrong source for
+# dim_seller and dim_product in THIS project:
+#
+#   1. A snapshot only knows what it was running to see. Every environment
+#      here starts empty: each pull request builds into a fresh schema, and
+#      so will prod's first build. A fresh snapshot holds ONE version per
+#      id, the current one. Dimensions built on it would have no history in
+#      CI and prod while dev (which has been snapshotting for a while) would
+#      have some: the same code, different tables. Bronze, which keeps every
+#      row it ever received, gives the same history everywhere.
+#   2. A snapshot dates a version by when it was LOADED (December 2026). The
+#      sales are from 2016 to 2018, so no sale would fall inside any
+#      version. The bronze-derived models use a business effective date
+#      instead (seeds/change_batches.csv).
+#
+# So the snapshots are kept side by side with the derived history, as a
+# record of what dbt observed and when, and a test on each
+# (snapshot_agrees_with_versions) checks that whatever they captured agrees
+# with bronze.
+#
+# RUNNING THEM. `dbt snapshot`, or `dbt build`, which runs them in DAG order
+# after the staging models they read. To capture a change batch, run the
+# snapshot before AND after applying it; two batches applied between two
+# runs show up as one change, and the middle version is never recorded.
+# A row deleted from the source is ignored (dbt's default): its last
+# version stays open. Bronze never deletes, so this does not arise.
+#
+# WHERE THEY ARE BUILT. dbt_project.yml gives snapshots +schema: snapshots,
+# which macros/generate_schema_name.sql turns into dev_snapshots on dev,
+# <DBT_CI_SCHEMA>_snapshots in CI and snapshots on prod.
+
+snapshots:
+  - name: snap_sellers
+    description: >
+      History of sellers as observed by dbt: one row per version of a seller
+      that some snapshot run saw. Reads stg_olist__sellers (one current row
+      per seller). Not the source of dim_seller; see the notes at the top of
+      this file.
+    relation: ref('stg_olist__sellers')
+    config:
+      unique_key: seller_id
+      strategy: timestamp
+      updated_at: _ingested_at
+    columns:
+      - name: seller_id
+        description: The seller. Repeats once a change has been captured.
+        data_tests:
+          - not_null
+          - snapshot_agrees_with_versions:
+              arguments:
+                versions: ref('stg_olist__seller_versions')
+                attributes:
+                  - seller_zip_code_prefix
+                  - seller_city
+                  - seller_state
+                  - _source_file
+      - name: dbt_scd_id
+        description: dbt's key for the version, a hash of seller_id and dbt_valid_from.
+        data_tests:
+          - unique
+          - not_null
+      - name: dbt_valid_from
+        description: >
+          When this version became the current one: the _ingested_at of its
+          bronze row (timestamp strategy). A load time, not a business date.
+        data_tests:
+          - not_null
+      - name: dbt_valid_to
+        description: >
+          When the next version replaced it (that version's _ingested_at).
+          Null while the version is current.
+
+  - name: snap_products
+    description: >
+      History of products as observed by dbt: one row per version of a
+      product that some snapshot run saw. Reads stg_olist__products (one
+      current row per product, category in Portuguese). Not the source of
+      dim_product; see the notes at the top of this file.
+    relation: ref('stg_olist__products')
+    config:
+      unique_key: product_id
+      strategy: timestamp
+      updated_at: _ingested_at
+    columns:
+      - name: product_id
+        description: The product. Repeats once a change has been captured.
+        data_tests:
+          - not_null
+          - snapshot_agrees_with_versions:
+              arguments:
+                versions: ref('stg_olist__product_versions')
+                attributes:
+                  - product_category_name
+                  - product_name_length
+                  - product_description_length
+                  - product_photos_count
+                  - product_weight_g
+                  - product_length_cm
+                  - product_height_cm
+                  - product_width_cm
+                  - _source_file
+      - name: dbt_scd_id
+        description: dbt's key for the version, a hash of product_id and dbt_valid_from.
+        data_tests:
+          - unique
+          - not_null
+      - name: dbt_valid_from
+        description: >
+          When this version became the current one: the _ingested_at of its
+          bronze row. A load time, not a business date.
+        data_tests:
+          - not_null
+      - name: dbt_valid_to
+        description: When the next version replaced it. Null while the version is current.

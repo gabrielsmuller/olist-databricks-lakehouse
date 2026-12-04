@@ -283,24 +283,37 @@ models:
 
   - name: dim_product
     description: >
-      One row per product, plus one "unknown" row. Grain: product_key (a
-      hash of product_id). Current attributes only (type 1): every sale is
-      reported under the product's present category.
+      One row per VERSION of a product, plus one "unknown" row. Grain:
+      product_key (a hash of product_id and valid_from). A type 2 dimension:
+      a re-categorised product keeps a row for each category it has had,
+      valid for valid_from <= date < valid_to, and a sale points at the
+      version valid on its purchase date. Filter on is_current for one row
+      per product.
     config:
       contract:
         enforced: true
     data_tests:
+      # one row per version in the parent, plus the unknown member
       - row_count_matches:
           arguments:
-            to: ref('int_products__with_category')
+            to: ref('int_products__versioned')
             added_rows: 1
+      # no overlap and no gap between the versions of a product (explained
+      # on int_sellers__versioned); checked again here because this is the
+      # table the fact joins to, unknown member included
+      - dbt_utils.mutually_exclusive_ranges:
+          arguments:
+            lower_bound_column: valid_from
+            upper_bound_column: valid_to
+            partition_by: product_id
+            gaps: not_allowed
     columns:
       - name: product_key
         data_type: string
         description: >
-          Surrogate key: md5 hash of product_id, built with
-          dbt_utils.generate_surrogate_key. '-1' for the unknown member. In
-          Phase 5 it becomes one key per VERSION of a product.
+          Surrogate key, one per VERSION: md5 hash of product_id and
+          valid_from, built with dbt_utils.generate_surrogate_key. '-1' for
+          the unknown member.
         constraints:
           - type: not_null
           - type: primary_key
@@ -312,12 +325,49 @@ models:
       - name: product_id
         data_type: string
         description: >
-          Natural key from the source. Unique today; it will repeat once
-          history is kept. 'unknown' for the unknown member.
+          Natural key from the source. Repeats, once per version; unique
+          among the current rows. 'unknown' for the unknown member.
         constraints:
           - type: not_null
         data_tests:
-          - unique
+          # `where` restricts a test to some rows: here, one current row per
+          # product. Without it the test would fail on every product that
+          # has history, which is exactly what a type 2 dimension is for.
+          - unique:
+              config:
+                where: "is_current"
+          - not_null
+          # the versions of each product cover all of time, with exactly
+          # one current row (tests/generic/validity_covers_all_time.sql)
+          - validity_covers_all_time
+      - name: valid_from
+        data_type: date
+        description: >
+          First day this version is valid (included). 1900-01-01 for a
+          product's first version and for the unknown member; the change's
+          effective date for a later version.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+      - name: valid_to
+        data_type: date
+        description: >
+          Day the next version takes over (NOT included). 9999-12-31 on the
+          current version: a placeholder for "not ended", so do not display
+          it or subtract from it; use is_current.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+      - name: is_current
+        data_type: boolean
+        description: >
+          True on the version in force now: exactly one row per product.
+          Filter on it for current-state reporting (every sale under the product's category today).
+        constraints:
+          - type: not_null
+        data_tests:
           - not_null
       - name: product_category
         data_type: string
@@ -357,34 +407,44 @@ models:
       - name: _ingested_at
         data_type: timestamp
         description: >
-          When the product's current version was written to bronze (UTC).
-          Moves when a change batch lands a new version.
+          When this version's row was written to bronze (UTC). A load time,
+          not a business date: valid_from says when the version applies.
       - name: _source_file
         data_type: string
-        description: Bronze landing file of the current version; tells a change batch from the first load.
+        description: Bronze landing file of this version; tells a change batch from the first load.
 
   - name: dim_seller
     description: >
-      One row per seller, plus one "unknown" row. Grain: seller_key (a hash
-      of seller_id). Current attributes only (type 1): every sale is
-      reported under the seller's present address. City and state are taken
-      from the zip prefix, because the typed values are wrong for some
-      sellers.
+      One row per VERSION of a seller, plus one "unknown" row. Grain:
+      seller_key (a hash of seller_id and valid_from). A type 2 dimension: a
+      seller who moved keeps a row for each address, valid for
+      valid_from <= date < valid_to, and a sale points at the version valid
+      on its purchase date. Filter on is_current for one row per seller.
+      City and state are taken from the zip prefix, because the typed
+      values are wrong for some sellers.
     config:
       contract:
         enforced: true
     data_tests:
+      # one row per version in the parent, plus the unknown member
       - row_count_matches:
           arguments:
-            to: ref('stg_olist__sellers')
+            to: ref('int_sellers__versioned')
             added_rows: 1
+      # no overlap and no gap between the versions of a seller
+      - dbt_utils.mutually_exclusive_ranges:
+          arguments:
+            lower_bound_column: valid_from
+            upper_bound_column: valid_to
+            partition_by: seller_id
+            gaps: not_allowed
     columns:
       - name: seller_key
         data_type: string
         description: >
-          Surrogate key: md5 hash of seller_id, built with
-          dbt_utils.generate_surrogate_key. '-1' for the unknown member. In
-          Phase 5 it becomes one key per VERSION of a seller.
+          Surrogate key, one per VERSION: md5 hash of seller_id and
+          valid_from, built with dbt_utils.generate_surrogate_key. '-1' for
+          the unknown member.
         constraints:
           - type: not_null
           - type: primary_key
@@ -396,12 +456,45 @@ models:
       - name: seller_id
         data_type: string
         description: >
-          Natural key from the source. Unique today; it will repeat once
-          history is kept. 'unknown' for the unknown member.
+          Natural key from the source. Repeats, once per version; unique
+          among the current rows. 'unknown' for the unknown member.
         constraints:
           - type: not_null
         data_tests:
-          - unique
+          # one CURRENT row per seller (see dim_product.product_id)
+          - unique:
+              config:
+                where: "is_current"
+          - not_null
+          - validity_covers_all_time
+      - name: valid_from
+        data_type: date
+        description: >
+          First day this version is valid (included). 1900-01-01 for a
+          seller's first version and for the unknown member; the change's
+          effective date for a later version.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+      - name: valid_to
+        data_type: date
+        description: >
+          Day the next version takes over (NOT included). 9999-12-31 on the
+          current version: a placeholder for "not ended", so do not display
+          it or subtract from it; use is_current.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+      - name: is_current
+        data_type: boolean
+        description: >
+          True on the version in force now: exactly one row per seller.
+          Filter on it for current-state reporting (every sale at the seller's address today).
+        constraints:
+          - type: not_null
+        data_tests:
           - not_null
       - name: seller_zip_code_prefix
         data_type: string
@@ -441,11 +534,11 @@ models:
       - name: _ingested_at
         data_type: timestamp
         description: >
-          When the seller's current version was written to bronze (UTC).
-          Moves when a change batch lands a new version.
+          When this version's row was written to bronze (UTC). A load time,
+          not a business date: valid_from says when the version applies.
       - name: _source_file
         data_type: string
-        description: Bronze landing file of the current version; tells a change batch from the first load.
+        description: Bronze landing file of this version; tells a change batch from the first load.
 
   - name: fct_order_items
     description: >
@@ -516,8 +609,12 @@ models:
       # This is the test that notices a missing dimension row. The
       # relationships tests on the three keys cannot fail while the fact is
       # rebuilt in full, because each key is either read from the dimension
-      # or is the unknown member's; they start to matter in Phase 5, when
-      # the fact keeps rows from earlier runs.
+      # or is the unknown member's; they start to matter in Phase 5b, when
+      # the fact becomes incremental and keeps rows from earlier runs.
+      #
+      # With type 2 dimensions there is one more way to get here: a seller
+      # or product whose versions leave a GAP on the purchase date matches
+      # no version. The range tests on the dimensions fail on that first.
       #
       # It can only fire when the marts are built without the bronze tests
       # (`dbt build --select marts`, `dbt run`). In a plain `dbt build` the
@@ -582,7 +679,12 @@ models:
                 field: customer_key
       - name: product_key
         data_type: string
-        description: Key to dim_product. '-1' if the product is not in the dimension.
+        description: >
+          Key to dim_product: the VERSION of the product that was valid on
+          purchase_date (product_id matches and valid_from <= purchase_date
+          < valid_to). Join on it with plain equality to report the sale
+          under the category the product had when it was sold. '-1' if the
+          product is not in the dimension.
         constraints:
           - type: not_null
         data_tests:
@@ -593,7 +695,10 @@ models:
                 field: product_key
       - name: seller_key
         data_type: string
-        description: Key to dim_seller. '-1' if the seller is not in the dimension.
+        description: >
+          Key to dim_seller: the VERSION of the seller that was valid on
+          purchase_date, so the sale is reported at the address the seller
+          had when it was made. '-1' if the seller is not in the dimension.
         constraints:
           - type: not_null
         data_tests:
@@ -646,12 +751,17 @@ models:
         description: Natural key of the person, kept for tracing.
       - name: product_id
         data_type: string
-        description: Natural key of the product. Phase 5 uses it to find the product's version.
+        description: >
+          Natural key of the product, the same across its versions. Join it
+          to dim_product where is_current to report under the product's
+          present category instead.
         constraints:
           - type: not_null
       - name: seller_id
         data_type: string
-        description: Natural key of the seller. Phase 5 uses it to find the seller's version.
+        description: >
+          Natural key of the seller, the same across its versions. Join it
+          to dim_seller where is_current for the seller's present address.
         constraints:
           - type: not_null
       - name: order_status

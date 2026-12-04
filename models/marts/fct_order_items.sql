@@ -32,11 +32,28 @@
 --
 -- KEYS. customer_key, product_key and seller_key are read FROM the
 -- dimensions, by joining on the natural id, and not re-computed here. The
--- dimension alone decides what its key is; when Phase 5 gives sellers and
--- products several versions, only the join condition below changes (natural
--- id AND purchase date within the version's validity) and this model's
--- columns stay as they are. The natural ids are carried as well, so a row
--- can always be traced without a join.
+-- dimension alone decides what its key is. The natural ids are carried as
+-- well, so a row can always be traced without a join.
+--
+-- VERSIONS (the "point-in-time" join). dim_seller and dim_product are type 2
+-- dimensions: a seller who moved, or a product that was re-categorised, has
+-- one row per version, each valid for a range of dates. A sale must point at
+-- the version that was in force WHEN IT WAS MADE, so the join to those two
+-- dimensions has two parts:
+--
+--     the natural id matches
+--     AND valid_from <= purchase date < valid_to
+--
+-- The versions of an id cover every date exactly once (tested on the
+-- dimensions), so the second part picks exactly one row and the join still
+-- cannot add rows. Leave it out and every sale of a changed seller would be
+-- repeated once per version; replace it with "is_current" and nothing would
+-- be repeated, but every past sale would silently move to the seller's
+-- present address. tests/fct_order_items__keys_are_valid_on_purchase_date.sql
+-- fails in both cases.
+--
+-- Once stored, the key says everything: a query joins fact to dimension on
+-- seller_key = seller_key and needs no date logic.
 --
 -- A natural id with no match in its dimension gets the unknown member's key
 -- instead of a null, so the row stays in every total (macros/unknown_key.sql).
@@ -211,7 +228,8 @@ joined as (
         end as delivered_date,
         orders.estimated_delivery_date,
 
-        -- natural ids, kept for tracing and for the Phase 5 version lookup
+        -- natural ids, kept for tracing and for reaching a seller's or
+        -- product's CURRENT version (join on the id where is_current)
         order_customers.customer_unique_id,
         item_shares.product_id,
         item_shares.seller_id,
@@ -235,7 +253,7 @@ joined as (
         -- dataset): nothing was recorded, which is not the same as 0 paid.
         cast(item_shares.allocated_payment_value as decimal(10, 2)) as allocated_payment_value,
 
-        -- WATERMARKS for the incremental load (Phase 5). A row here is built
+        -- WATERMARKS for the incremental load (Phase 5b). A row here is built
         -- from three bronze tables, and each is loaded by its own statement
         -- at its own time, so there is one load time per table. An
         -- incremental run must compare each table's new rows with that
@@ -260,10 +278,21 @@ joined as (
         on orders.customer_id = order_customers.customer_id
     left join dim_customer
         on order_customers.customer_unique_id = dim_customer.customer_unique_id
+    -- The two versioned dimensions: natural id AND the purchase date within
+    -- the version's validity range. The range is half-open (the day a new
+    -- version starts belongs to the new version), hence >= and <. The
+    -- comparison is between dates: the purchase timestamp is cast first, so
+    -- a sale at 23:59 on the last day of a version still belongs to it.
     left join dim_product
-        on item_shares.product_id = dim_product.product_id
+        on
+            item_shares.product_id = dim_product.product_id
+            and cast(orders.purchased_at as date) >= dim_product.valid_from
+            and cast(orders.purchased_at as date) < dim_product.valid_to
     left join dim_seller
-        on item_shares.seller_id = dim_seller.seller_id
+        on
+            item_shares.seller_id = dim_seller.seller_id
+            and cast(orders.purchased_at as date) >= dim_seller.valid_from
+            and cast(orders.purchased_at as date) < dim_seller.valid_to
 
 )
 

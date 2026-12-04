@@ -38,8 +38,10 @@ the whole layer takes about 90 seconds.
 | `stg_olist__order_payments` | (order, payment sequence) | Money as `decimal(10, 2)` |
 | `stg_olist__order_reviews` | (review, order) | Comments trimmed, empty to null |
 | `stg_olist__customers` | `customer_id` (one per order, not per person) | City and state normalised |
-| `stg_olist__sellers` | seller, **current version** | Keeps the latest row per seller |
-| `stg_olist__products` | product, **current version** | Keeps the latest row per product; fixes the `lenght` typo |
+| `stg_olist__seller_versions` | (seller, change batch): **every version** | City and state normalised; reads the batch number from the landing file's name |
+| `stg_olist__sellers` | seller, **current version** | Keeps the latest row per seller from `stg_olist__seller_versions` |
+| `stg_olist__product_versions` | (product, change batch): **every version** | Fixes the `lenght` typo; reads the batch number |
+| `stg_olist__products` | product, **current version** | Keeps the latest row per product from `stg_olist__product_versions` |
 | `stg_olist__geolocation` | raw point (no key) | City and state normalised; nothing removed |
 | `stg_olist__product_category_name_translation` | Portuguese category name | Nothing |
 
@@ -51,7 +53,9 @@ the whole layer takes about 90 seconds.
 | `int_order_items__aggregated_to_orders` | order with an item | 775 orders have no items |
 | `int_order_reviews__latest_per_order` | order with a review | 768 orders have no review |
 | `int_orders__delivery_metrics` | order | None: same rows as `stg_olist__orders` |
-| `int_products__with_category` | product | None: same rows as `stg_olist__products` |
+| `int_sellers__versioned` | version of a seller (`seller_id`, `valid_from`) | None: same rows as `stg_olist__seller_versions` |
+| `int_products__versioned` | version of a product (`product_id`, `valid_from`) | None: same rows as `stg_olist__product_versions` |
+| `int_products__with_category` | product, current version | None: same rows as `stg_olist__products` |
 | `int_customers__unique_customers` | person (`customer_unique_id`) with a landed order | People whose orders have not landed |
 | `int_geolocation__collapsed_to_zip_prefix` | zip code prefix | 157 customer prefixes and 7 sellers' prefixes are not in the source |
 
@@ -120,9 +124,13 @@ same thing:
 
 **Sellers and products: where the history is.** Bronze is append-only, so after a change
 batch an id has several rows there. `stg_olist__sellers` and `stg_olist__products` expose
-one row per id, the version that arrived last. The older versions are not copied into
-silver; they stay in bronze (`source('bronze', 'sellers')`), which remains the complete
-history. This is what the Phase 5 snapshot needs: a dbt snapshot compares "the current
+one row per id, the version that arrived last. Since Phase 5a every version is exposed
+too, cleaned by the same rules, in `stg_olist__seller_versions` and
+`stg_olist__product_versions` (one row per bronze row); the current-version models
+select from them. `int_sellers__versioned` and `int_products__versioned` then give each
+version the dates it was valid between, which is what the type 2 dimensions in gold are
+built on ([GOLD.md](GOLD.md#history-type-2-dimensions)). The current-version models are
+what the dbt snapshots read: a snapshot compares "the current
 row per id now" with "the current row per id at my last run", so it must read a model
 with one row per id. Both models carry `_ingested_at` (it changes when a new version
 arrives, so it works as an "updated at" column) and `_source_file` (it tells a change
@@ -244,9 +252,14 @@ out.
 
 ## Tests
 
-`dbt build --select staging intermediate` runs 210 tests:
+`dbt build --select staging intermediate` runs 265 tests (counted with `dbt ls` after
+Phase 5a, which added the four version models; they and the seed `change_batches` that
+dates the versions are described in [GOLD.md](GOLD.md#history-type-2-dimensions)):
 
-- **142 on the 16 silver models** (91 on staging, 51 on intermediate);
+- **178 on the 20 silver models** (105 on staging, 73 on intermediate);
+- **19 defined elsewhere that read a silver model**, so the selector includes them: 14
+  from the marts file, 2 on the snapshots and 3 singular tests. They need gold and the
+  snapshots to exist;
 - **68 on the bronze sources**. They are selected too because the sources file lives in
   `models/staging/`, and a path selector picks up everything defined under that path.
   65 date from Phase 2; 3 were added here (amounts have exactly two decimals).
@@ -347,6 +360,10 @@ Of the 80,450 orders, 77,869 are `delivered` (`is_delivered`), 77,867 have measu
      the bronze history instead of from a snapshot; or give each change batch a
      simulated business-effective date inside the sales period and use that as the
      validity date.
+   - **Resolved in Phase 5a, with both:** the versions are derived from bronze, and a
+     seed gives each change batch an effective date. Gold now reports each sale with
+     the attributes valid on its purchase date. See
+     [GOLD.md](GOLD.md#history-type-2-dimensions).
 9. **For the incremental fact (Phase 5).** Every staging model carries `_ingested_at`,
    and the order-grain aggregates carry the latest `_ingested_at` of their rows. The
    four order tables are loaded by separate statements with different times, so the

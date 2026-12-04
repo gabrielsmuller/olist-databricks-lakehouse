@@ -312,11 +312,183 @@ models:
       - name: _ingested_at
         description: When the order row was written to bronze (UTC).
 
+  - name: int_sellers__versioned
+    description: >
+      One row per version of a seller, with the dates it was valid between
+      (valid_from <= date < valid_to) and an is_current flag. Grain:
+      (seller_id, valid_from). The history behind dim_seller, derived from
+      bronze's append-only rows and dated with the seed change_batches.
+    data_tests:
+      # one row per bronze row: the joins to the seed added or
+      # dropped nothing
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: ref('stg_olist__seller_versions')
+      # the grain
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - seller_id
+              - valid_from
+      # NO OVERLAP AND NO GAP between the versions of one seller: every
+      # version starts before it ends (a range of zero days is refused), and
+      # each ends exactly where the next begins. A dbt_utils test; with
+      # gaps: not_allowed it compares each valid_to with the next valid_from
+      # inside the partition.
+      - dbt_utils.mutually_exclusive_ranges:
+          arguments:
+            lower_bound_column: valid_from
+            upper_bound_column: valid_to
+            partition_by: seller_id
+            gaps: not_allowed
+    columns:
+      - name: seller_id
+        description: Seller key. Repeats, once per version.
+        data_tests:
+          - not_null
+          # the versions of a seller reach from the beginning of time to
+          # the open end, with exactly one current row
+          # (tests/generic/validity_covers_all_time.sql)
+          - validity_covers_all_time
+          # "Current" is defined twice in this project: is_current here is
+          # the version with the highest batch number, while
+          # stg_olist__sellers and the snapshot take the row with the latest
+          # _ingested_at. This test fails if the two ever disagree for a
+          # seller, for example because a batch file was loaded after a
+          # higher-numbered one. `where` restricts it to the current rows;
+          # is_latest_version_of then checks that each one carries the
+          # newest _ingested_at bronze has for its id.
+          - is_latest_version_of:
+              arguments:
+                history: source('bronze', 'sellers')
+              config:
+                where: "is_current"
+      - name: version_number
+        description: 1 for the seller's first version, 2 for the next, in batch order.
+        data_tests:
+          - not_null
+      - name: valid_from
+        description: >
+          First day the version is valid (included). 1900-01-01 for a
+          seller's first version; the change batch's effective date (seed
+          change_batches) for a later one. A date, never a timestamp.
+        data_tests:
+          # null would mean a change batch with no row in the seed
+          - not_null
+      - name: valid_to
+        description: >
+          Day the next version takes over (NOT included): the next version's
+          valid_from. 9999-12-31 on the current version.
+        data_tests:
+          - not_null
+      - name: is_current
+        description: True on the version in force now; exactly one per seller.
+        data_tests:
+          - not_null
+      - name: seller_zip_code_prefix
+        description: Zip prefix of this version.
+      - name: seller_city
+        description: City of this version, as typed (cleaned of case and accents only).
+      - name: seller_state
+        description: State of this version, as given.
+      - name: change_batch_number
+        description: The load this version came from; 0 is the first load.
+      - name: _ingested_at
+        description: When this version was written to bronze (UTC). A load time, not a business date.
+      - name: _source_file
+        description: Bronze landing file of this version.
+
+  - name: int_products__versioned
+    description: >
+      One row per version of a product, with its category in English and
+      the dates it was valid between (valid_from <= date < valid_to). Grain:
+      (product_id, valid_from). The history behind dim_product. The
+      category comes through a left join, so versions with no category or
+      no translation are kept.
+    data_tests:
+      # one row per bronze row: the joins to the seed and to the translations added or
+      # dropped nothing
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: ref('stg_olist__product_versions')
+      # the grain
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - product_id
+              - valid_from
+      # NO OVERLAP AND NO GAP between the versions of one product: every
+      # version starts before it ends (a range of zero days is refused), and
+      # each ends exactly where the next begins. A dbt_utils test; with
+      # gaps: not_allowed it compares each valid_to with the next valid_from
+      # inside the partition.
+      - dbt_utils.mutually_exclusive_ranges:
+          arguments:
+            lower_bound_column: valid_from
+            upper_bound_column: valid_to
+            partition_by: product_id
+            gaps: not_allowed
+    columns:
+      - name: product_id
+        description: Product key. Repeats, once per version.
+        data_tests:
+          - not_null
+          - validity_covers_all_time
+          # is_current (highest batch number) is the row that arrived last
+          # (see int_sellers__versioned.seller_id)
+          - is_latest_version_of:
+              arguments:
+                history: source('bronze', 'products')
+              config:
+                where: "is_current"
+      - name: version_number
+        description: 1 for the product's first version, 2 for the next, in batch order.
+        data_tests:
+          - not_null
+      - name: valid_from
+        description: >
+          First day the version is valid (included). 1900-01-01 for a
+          product's first version; the change batch's effective date (seed
+          change_batches) for a later one. A date, never a timestamp.
+        data_tests:
+          # null would mean a change batch with no row in the seed
+          - not_null
+      - name: valid_to
+        description: >
+          Day the next version takes over (NOT included): the next version's
+          valid_from. 9999-12-31 on the current version.
+        data_tests:
+          - not_null
+      - name: is_current
+        description: True on the version in force now; exactly one per product.
+        data_tests:
+          - not_null
+      - name: product_category_name
+        description: Category in Portuguese, as this version has it. Null for 610 products.
+      - name: product_category
+        description: >
+          Category of this version for reporting, never null: the English
+          name; the Portuguese name for the 2 categories with no
+          translation; 'unknown' when the product has no category.
+        data_tests:
+          - not_null
+      - name: has_category_translation
+        description: True when product_category is a real English name from the translation table.
+        data_tests:
+          - not_null
+      - name: change_batch_number
+        description: The load this version came from; 0 is the first load.
+      - name: _ingested_at
+        description: When this version was written to bronze (UTC). A load time, not a business date.
+      - name: _source_file
+        description: Bronze landing file of this version.
+
   - name: int_products__with_category
     description: >
       One row per product (current version). Grain: product_id; same rows as
-      stg_olist__products. Adds the English category through a left join, so
-      products with no category or no translation are kept.
+      stg_olist__products. It is int_products__versioned filtered to
+      is_current, so the English category is resolved by the same rule for
+      current and historical versions.
     data_tests:
       - dbt_utils.equal_rowcount:
           arguments:

@@ -40,11 +40,25 @@ Two goals, equally weighted:
   a snapshot and source freshness would have nothing to act on. The loader therefore
   ingests orders by purchase month, stamping `_ingested_at` and `_source_file`, so new
   batches can be "landed" on demand. A small script also simulates changes to seller and
-  product attributes, giving the SCD2 snapshot real history to capture.
+  product attributes, giving the type 2 dimensions and the snapshots real history.
+- **History comes from bronze, not from a snapshot** (decided in Phase 5a). Bronze is
+  append-only, so it keeps every version of a changed seller or product, and the type 2
+  dimensions are derived from it. A dbt snapshot only holds what it happened to observe,
+  and every environment here starts empty (a per-PR CI schema, prod's first build): a
+  fresh snapshot would give one version per id and disagree with dev. Snapshots are
+  still delivered, side by side, with a test that they agree with bronze.
+- **Versions carry a business-effective date, not a load date.** Bronze rows are stamped
+  in 2026; the sales are from 2016 to 2018. A seed (`seeds/change_batches.csv`) gives
+  each change batch its effective date: the first day of the month after the latest
+  purchase month landed when the batch is applied (batch 1: 2018-06-01). A change dated
+  that way never touches sales already in the fact; a back-dated one needs a full
+  refresh of the fact. Details in [GOLD.md](GOLD.md#history-type-2-dimensions).
 - **dbt layers.** `staging` (one model per source table: rename, cast, deduplicate),
   `intermediate` (joins and business logic), `marts` (star schema plus one wide table).
 - **Star schema.** `fct_order_items` at order-item grain, with `dim_customer`,
   `dim_product`, `dim_seller`, `dim_date`, and `obt_orders` for dashboards.
+  `dim_seller` and `dim_product` are type 2 (one row per version, key = hash of the id
+  and `valid_from`); the fact joins on "purchase date within the version's validity".
 - **Known data traps, each covered by a test:**
   - `customer_id` is per order; `customer_unique_id` is the person. `dim_customer` uses the latter.
   - `review_id` is not unique, and one order can have several reviews.
@@ -66,9 +80,16 @@ review session with fresh context. Phases run one at a time because they share f
 | 2 | Bronze | Volume upload and sliced loader producing Delta tables with ingestion metadata; dbt `sources` | Delta, volumes, `COPY INTO`, sources |
 | 3 | Silver | Staging and intermediate models, with generic tests | `ref`/`source`, materializations, the DAG, tests |
 | 4 | Gold | Star schema and `obt_orders`, with relationship and grain tests | Dimensional modelling, surrogate keys, fan-out |
-| 5 | The gaps | Incremental fact, SCD2 snapshots, singular and unit tests, source freshness, docs site | `is_incremental()`, merge strategy, snapshots, contracts |
+| 5a | History | Type 2 `dim_seller` and `dim_product` derived from bronze, effective dates in a seed, the fact's point-in-time join, dbt snapshots side by side | SCD2, validity ranges, effective vs load time, seeds, snapshots |
+| 5b | The gaps | Incremental fact, a held-back month landed, change batch 2, unit tests, source freshness, docs site | `is_incremental()`, merge strategy, watermarks, unit tests |
 | 6 | Automation | Scheduled Databricks job; GitHub Actions running `dbt build` on each pull request | Jobs, CI for data, slim CI with `state:modified` |
 | 7 | Output | Dashboard (sales by month, delivery delays, review scores); README with architecture diagram | AI/BI dashboards, presenting a project |
+
+Phase 5 was split in two pull requests because history and incremental loading each
+change how the fact is built, and each is easier to review and to study alone. 5a
+rebuilds the fact in full with new keys; 5b then makes it incremental on top of stable
+keys. Contracts and singular tests, first planned for Phase 5, arrived in Phase 4.
+
 ## Working agreement
 
 - Build sessions keep pull requests small enough to read, and write a short "why" note for

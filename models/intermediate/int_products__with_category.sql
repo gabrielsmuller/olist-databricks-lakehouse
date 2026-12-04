@@ -1,57 +1,48 @@
--- One row per product, with its category in English. Grain: product_id.
+-- One row per product, with its category in English: the CURRENT version.
+-- Grain: product_id.
 --
--- A left join, on purpose. An inner join would silently drop every product
--- whose category has no translation, and with it that product's sales in any
--- model built on top. Two things are missing in the source:
---   * 610 products have no category at all;
---   * 2 categories (pc_gamer, portateis_cozinha_e_preparadores_de_alimentos)
---     have no row in the translation table.
+-- This is int_products__versioned (every version of every product, with
+-- validity dates) filtered to the rows that are current. The category rule
+-- lives there, once, so a product's current row and its older versions are
+-- translated the same way:
 --
--- product_category is always filled, so gold can group by it with no null
--- bucket: the English name, else the Portuguese name, else 'unknown'.
--- has_category_translation tells the three cases apart from real names.
+--   product_category is always filled: the English name, else the Portuguese
+--   name (2 categories have no translation), else 'unknown' (610 products
+--   have no category). has_category_translation tells the cases apart.
+--
+-- Use this model for "what is this product now"; use int_products__versioned
+-- (or dim_product in gold) for "what was it when it was sold".
 
-with products as (
+with versions as (
 
-    select * from {{ ref('stg_olist__products') }}
+    select * from {{ ref('int_products__versioned') }}
 
 ),
 
-translations as (
-
-    select * from {{ ref('stg_olist__product_category_name_translation') }}
-
-),
-
-joined as (
+current_version as (
 
     select
-        products.product_id,
+        product_id,
 
         -- as in the source (Portuguese); null when the product has none
-        products.product_category_name,
-        coalesce(
-            translations.product_category_name_english,
-            products.product_category_name,
-            'unknown'
-        ) as product_category,
-        translations.product_category_name is not null as has_category_translation,
+        product_category_name,
+        product_category,
+        has_category_translation,
 
-        products.product_name_length,
-        products.product_description_length,
-        products.product_photos_count,
-        products.product_weight_g,
-        products.product_length_cm,
-        products.product_height_cm,
-        products.product_width_cm,
+        product_name_length,
+        product_description_length,
+        product_photos_count,
+        product_weight_g,
+        product_length_cm,
+        product_height_cm,
+        product_width_cm,
 
-        products._ingested_at,
-        products._source_file
+        _ingested_at,
+        _source_file
 
-    from products
-    left join translations
-        on products.product_category_name = translations.product_category_name
+    from versions
+    where is_current
 
 )
 
-select * from joined
+select * from current_version

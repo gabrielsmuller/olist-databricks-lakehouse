@@ -363,12 +363,70 @@ models:
         data_tests:
           - not_null
 
+  - name: stg_olist__seller_versions
+    description: >
+      One row per version of a seller: every row bronze holds, cleaned.
+      Grain: (seller_id, change_batch_number). A change batch appends a new
+      row for a seller that "moved", so a changed seller has several rows
+      here. stg_olist__sellers keeps the newest; int_sellers__versioned
+      dates them. The address changes are synthetic; see docs/BRONZE.md.
+    data_tests:
+      # the grain: a seller appears at most once per batch
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - seller_id
+              - change_batch_number
+      # nothing filtered, nothing multiplied: exactly bronze's rows
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: source('bronze', 'sellers')
+    columns:
+      - name: seller_id
+        description: Seller key. NOT unique here; one row per version.
+        data_tests:
+          - not_null
+      - name: change_batch_number
+        description: >
+          Which load the row came from, read from the landing file's name:
+          0 for the first load (sellers.csv), 1 for
+          sellers_changes_batch_001.csv, and so on. Orders a seller's
+          versions and joins to the seed change_batches.
+        data_tests:
+          - not_null
+          # Every change batch in bronze has an effective date in the seed.
+          # A batch applied to bronze without a row in
+          # seeds/change_batches.csv fails here, before it can reach the
+          # dimension with no valid_from. The where clause leaves out batch
+          # 0, the first load, which has no seed row on purpose.
+          - relationships:
+              arguments:
+                to: ref('change_batches')
+                field: batch_number
+              config:
+                where: "change_batch_number > 0"
+      - name: seller_zip_code_prefix
+        description: First five digits of the zip code. Text, so leading zeros survive.
+      - name: seller_city
+        description: City as typed by the seller, lower case, single spaces, no accents.
+      - name: seller_state
+        description: Two-letter Brazilian state code, upper case.
+      - name: _ingested_at
+        description: When this version was written to bronze (UTC). A load time, not a business date.
+        data_tests:
+          - not_null
+      - name: _source_file
+        description: Bronze landing file of this version.
+        data_tests:
+          - not_null
+
   - name: stg_olist__sellers
     description: >
       One row per seller: the current version. Bronze keeps every version
-      (a change batch appends a new row for a seller that "moved"); this model
-      keeps the latest by _ingested_at. History stays in bronze. The address
-      changes are synthetic; see docs/BRONZE.md.
+      (a change batch appends a new row for a seller that "moved");
+      stg_olist__seller_versions exposes them all and this model keeps the
+      latest by _ingested_at. The address changes are synthetic; see
+      docs/BRONZE.md.
     columns:
       - name: seller_id
         description: Seller key. Unique here, unlike in bronze after a change batch.
@@ -418,12 +476,73 @@ models:
         data_tests:
           - not_null
 
+  - name: stg_olist__product_versions
+    description: >
+      One row per version of a product: every row bronze holds, cleaned.
+      Grain: (product_id, change_batch_number). A change batch appends a new
+      row for a product that was "re-categorised". stg_olist__products keeps
+      the newest; int_products__versioned dates them and adds the English
+      category. The category changes are synthetic; see docs/BRONZE.md.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - product_id
+              - change_batch_number
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: source('bronze', 'products')
+    columns:
+      - name: product_id
+        description: Product key. NOT unique here; one row per version.
+        data_tests:
+          - not_null
+      - name: change_batch_number
+        description: >
+          Which load the row came from: 0 for the first load (products.csv),
+          1 for products_changes_batch_001.csv, and so on.
+        data_tests:
+          - not_null
+          # every change batch in bronze has an effective date in the seed
+          # (see stg_olist__seller_versions)
+          - relationships:
+              arguments:
+                to: ref('change_batches')
+                field: batch_number
+              config:
+                where: "change_batch_number > 0"
+      - name: product_category_name
+        description: Category in Portuguese, as this version has it. Null for 610 products.
+      - name: product_name_length
+        description: Characters in the product name (product_name_lenght in the source).
+      - name: product_description_length
+        description: Characters in the description (product_description_lenght in the source).
+      - name: product_photos_count
+        description: Number of photos published (product_photos_qty in the source).
+      - name: product_weight_g
+        description: Weight in grams.
+      - name: product_length_cm
+        description: Package length in centimetres.
+      - name: product_height_cm
+        description: Package height in centimetres.
+      - name: product_width_cm
+        description: Package width in centimetres.
+      - name: _ingested_at
+        description: When this version was written to bronze (UTC). A load time, not a business date.
+        data_tests:
+          - not_null
+      - name: _source_file
+        description: Bronze landing file of this version.
+        data_tests:
+          - not_null
+
   - name: stg_olist__products
     description: >
       One row per product: the current version, chosen as in
-      stg_olist__sellers (latest _ingested_at). History stays in bronze. The
-      category is still in Portuguese; int_products__with_category adds
-      English. The category changes are synthetic; see docs/BRONZE.md.
+      stg_olist__sellers (latest _ingested_at) from
+      stg_olist__product_versions, which holds them all. The category is
+      still in Portuguese; int_products__versioned adds English. The
+      category changes are synthetic; see docs/BRONZE.md.
     columns:
       - name: product_id
         description: Product key. Unique here, unlike in bronze after a change batch.
