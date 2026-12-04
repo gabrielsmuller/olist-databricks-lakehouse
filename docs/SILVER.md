@@ -67,14 +67,23 @@ geolocation lookup), or the missing rows silently disappear from the result.
   times with no zone, and bronze was sliced by the month written in that text. A plain
   `timestamp` is an instant shown in the session's time zone, so a session in another
   zone would move orders placed near midnight into another day or month.
-  `timestamp_ntz` stores what the file says and cannot shift. A test proves it: the month
-  of `purchased_at` must equal the month in the name of the bronze file the order was
-  landed in.
+  `timestamp_ntz` stores what the file says and cannot shift. Two tests cover this, and
+  they prove different things:
+  - *No conversion was applied in staging*: the month of `purchased_at` must equal the
+    month in the name of the bronze file the order was landed in. This says nothing
+    about the type; it would also pass with a plain `timestamp` read in a UTC session.
+  - *The type is `timestamp_ntz`*: a test on `typeof()` of the four timestamp columns.
+    This is the one that fails if someone changes the cast.
 - **Money is `decimal(10, 2)`**, not `double`. Decimals add up exactly, so totals in
   silver match bronze to the cent (see the reconciliation below).
-- **Casts are strict.** A malformed value raises an error; it does not become a null.
-  Staging models are views, so the error appears when a test or a downstream table
-  reads the column, not when the view is created.
+- **Casts to timestamps, dates and integers are strict.** A malformed value raises an
+  error; it does not become a null. Staging models are views, so the error appears when
+  a test or a downstream table reads the column, not when the view is created.
+- **Casts to `decimal(10, 2)` are not strict about precision.** A value with more than
+  two decimal places (`10.999`) is rounded silently, with no error. Every amount in
+  the full dataset has exactly two decimals, and three tests on the bronze sources
+  (`price`, `freight_value`, `payment_value`) now assert that format, so a value that
+  would be rounded fails a test first.
 - `_ingested_at` stays a normal UTC `timestamp`: it is a real instant, set by the loader.
 
 ### Text
@@ -87,13 +96,15 @@ everywhere:
 - `trim_whitespace`: for free text (review comments). Removes whitespace at both ends,
   line breaks included, which SQL `trim()` would leave; keeps case and content.
 
-The first two are applied to city names and category names. State codes are trimmed and upper-cased. Ids
-and zip prefixes are left exactly as they are: they were checked to be clean, and a zip
+The first two are applied to city names and category names. State codes are trimmed
+and upper-cased. Ids and zip prefixes are left exactly as they are: they were checked to
+be clean, and a zip
 prefix must stay text so that `01037` keeps its zero (tested with a five-digit pattern).
 
 Staging normalises **form, not meaning**. A seller who typed `sao paulo / sao paulo`, an
-e-mail address or a zip code in the city field keeps that value (a handful of sellers). Nothing is
-translated in staging; the English category arrives in `int_products__with_category`.
+e-mail address or a zip code in the city field keeps that value (a handful of sellers).
+Nothing is translated in staging; the English category arrives in
+`int_products__with_category`.
 
 ### Deduplication: only sellers and products
 
@@ -120,6 +131,11 @@ batch from the first load).
 Today: 3,115 seller rows in bronze become 3,095 sellers, 20 of them on their batch-1
 version; 32,981 product rows become 32,951 products, 30 of them on their batch-1 version.
 
+`unique` on the id proves there is one row per seller, not that it is the newest one: a
+flipped sort would keep the oldest version and still pass. The generic test
+[is_latest_version_of](../tests/generic/is_latest_version_of.sql) closes that gap by
+comparing each kept row's `_ingested_at` with the newest one in bronze.
+
 ### One review per order: the latest answer
 
 547 orders in the full dataset have two or three reviews, and for 202 of them the scores
@@ -137,9 +153,19 @@ count reviews in staging, never by counting its rows.
 
 `int_order_payments__aggregated_to_orders` sums payments per order: total, count, one
 value column per payment type, the highest instalment count, and
-`primary_payment_type` (the type of the largest single payment; the earliest payment
-wins a tie). 2,246 orders mix two payment types, so the label is for grouping and the
-per-type columns are the full picture.
+`primary_payment_type`.
+
+`primary_payment_type` is **the type that paid the largest share of the order**:
+payments are summed per type, and the type with the highest total wins. Two vouchers of
+30 and a card of 40 give `voucher`. The alternative, the type of the single largest
+payment, would answer `credit_card` there; it depends on how a payment happened to be
+split, and the two readings differ on 40 orders in the full dataset. If two types paid
+exactly the same amount, the one used first wins (no such tie exists in the data). A
+test checks the result a second way: the value column of the chosen type must equal the
+largest of the five.
+
+2,246 orders mix two payment types, so the label is for grouping and the per-type
+columns are the full picture.
 
 ### One row per zip prefix
 
@@ -153,20 +179,41 @@ per-type columns are the full picture.
 - **City and state: the most frequent pair** among the prefix's points, chosen together
   so they match; ties go to the alphabetically first.
 
+A median needs a majority to outvote a wrong point, and some prefixes do not have one:
+1,042 prefixes have a single point and 641 have two. With two points the median is
+simply the midpoint, so where the two are far apart the position is a place between
+them that is neither. That is the case for **32 prefixes** (two points or fewer, more
+than one degree apart, roughly 100 km). The position is good for a map of Brazil, not
+for measuring distances for those prefixes; `point_count` shows how much evidence a
+row rests on.
+
 ### Delivery measures
 
-`int_orders__delivery_metrics` has every order. The measures (`days_to_deliver`,
-`delivery_delay_days`, `is_late`) are filled only when the status is `delivered` **and**
-a delivery date exists (`is_delivered`), and are null otherwise:
+`int_orders__delivery_metrics` has every order, and two flags that mean different
+things:
 
-- 8 orders are `delivered` with no delivery date: not measurable.
-- 6 orders are `canceled` but have a delivery date: a canceled order is not a delivery.
+| Flag | True when | Use it to |
+|------|-----------|-----------|
+| `is_delivered` | `order_status = 'delivered'` | Count delivered orders |
+| `has_delivery_measures` | delivered **and** a customer delivery date exists | Know which orders the measures cover |
+
+The measures (`days_to_deliver`, `delivery_delay_days`, `is_late`) are filled exactly
+when `has_delivery_measures` is true and are null otherwise:
+
+- 8 orders in the full dataset are `delivered` with no delivery date. They count as
+  delivered, but nothing can be measured, so the two flags differ for them.
+- 6 orders are `canceled` but have a delivery date: a canceled order is not a delivery,
+  so both flags are false.
 - There is no "overdue" flag for orders still in transit; it would need a "today".
 
+So a late rate is `count_if(is_late) / count_if(has_delivery_measures)`, not divided by
+delivered orders, and `avg(days_to_deliver)` needs no filter because averages skip
+nulls.
+
 **Late is judged on dates.** The promise is a day, so an order that arrives at 15:00 on
-the promised day is on time. Comparing timestamps instead would call 7,827 orders late
-in the full dataset; by date it is 6,535. `delivery_delay_days` is positive when late,
-zero on the promised day, negative when early.
+the promised day is on time. In the full dataset 6,534 measured orders are late by
+date; comparing timestamps instead would call 7,826 late. `delivery_delay_days` is
+positive when late, zero on the promised day, negative when early.
 
 `delivered_to_carrier_at` is not used in any measure: it is earlier than the purchase on
 166 orders and later than the customer delivery on 23.
@@ -192,12 +239,19 @@ out.
 | Layer | Materialization | Why |
 |-------|-----------------|-----|
 | staging | view | Light casts; always reflects bronze; nothing to store or refresh |
-| intermediate | view | Light logic; the marts that read it are tables, so each view runs once per build |
+| intermediate | view | Light logic. A view is recomputed by every test and every model that reads it, which is affordable here; dashboards read the marts (tables), never these views |
 | `int_geolocation__collapsed_to_zip_prefix` | **table** | A median over a million static rows; as a view it would be recomputed by every query and test |
 
 ## Tests
 
-208 tests on 16 models. Each model's first tests state its grain (`unique` and
+`dbt build --select staging intermediate` runs 210 tests:
+
+- **142 on the 16 silver models** (91 on staging, 51 on intermediate);
+- **68 on the bronze sources**. They are selected too because the sources file lives in
+  `models/staging/`, and a path selector picks up everything defined under that path.
+  65 date from Phase 2; 3 were added here (amounts have exactly two decimals).
+
+Each model's first tests state its grain (`unique` and
 `not_null` on the key). The four traps in the plan, and where each is tested:
 
 | Trap | Test |
@@ -211,6 +265,10 @@ out.
 ([tests/generic/sum_matches.sql](../tests/generic/sum_matches.sql)). A unique key proves
 an aggregate has the right grain; it does not prove the amounts survived. This compares
 a total in the aggregate with the same total in its parent.
+
+Tests are kept only if they could fail. A test that merely restates the SQL it checks
+(latitude inside the box the model filters on, `is_late` agreeing with the delay it is
+computed from) is always green and proves nothing, so there are none.
 
 **Tests that are deliberately absent**, because the data breaks them: "a delivered order
 has a delivery date" (8 exceptions), "the carrier date is after the purchase" (166),
@@ -244,7 +302,8 @@ After the first load (months through 2018-05, change batch 1), 3 December 2026:
 | Zip prefixes | 19,015 | 19,015 | 19,015 rows |
 | People with a landed order | 77,808 | | 77,808 rows |
 
-Of the 80,450 orders, 77,869 are `delivered`, 77,867 have measures, and 5,862 were late.
+Of the 80,450 orders, 77,869 are `delivered` (`is_delivered`), 77,867 have measures
+(`has_delivery_measures`), and 5,862 were late.
 
 ## What gold needs to know
 
@@ -261,12 +320,33 @@ Of the 80,450 orders, 77,869 are `delivered`, 77,867 have measures, and 5,862 we
    `product_category`.
 6. **`dim_seller`** comes from `stg_olist__sellers`. `seller_city` is free text; the
    geolocation lookup by `seller_zip_code_prefix` gives a cleaner city, when it exists.
+   - **Join on zip prefix, never on city name.** City strings do not match across
+     models: for sellers and customers found in the lookup, the city differs from the
+     lookup's for 105 sellers and 181 customer records (spelling variants, districts,
+     junk).
+   - **`seller_state` is as given in the source, not corrected.** For 35 sellers it
+     disagrees with the state of their zip prefix in the lookup (none of them from a
+     change batch). Decide in gold which one a "sales by state" chart uses, and say so.
+     Customer states agree with the lookup everywhere.
+   - **Positions of sparse prefixes are rough**: see "One row per zip prefix" (32
+     prefixes sit between two distant points; 4 have no position).
 7. **`dim_date`**: `cast(purchased_at as date)` is the order date. Do not convert time
    zones. Dates in the data run from 2016-09-04 to 2018-10-17 for purchases; deliveries
    and estimates run later.
-8. **Sellers and products show their current attributes**, so sales made before a
-   synthetic change are reported under the new city or category until the Phase 5
-   snapshot adds history.
+8. **Sellers and products show their current attributes**, so every sale, old or new,
+   is reported under the seller's current city and the product's current category.
+   **The Phase 5 snapshot will not fix this by itself. Open design point:**
+   - A dbt snapshot stamps a version with the time the snapshot *ran*
+     (`dbt_valid_from`). That will be a 2026 load time. The sales are from 2016 to
+     2018, so joining a sale to "the version valid on the sale date" finds nothing
+     useful: every sale predates every version.
+   - Change batch 1 landed before any snapshot exists, so the first snapshot sees those
+     20 sellers and 30 products already changed. Their pre-change values will never be
+     in a dbt snapshot. They exist only in bronze.
+   - Options for Phase 5 (not implemented here): build the SCD2 validity ranges from
+     the bronze history instead of from a snapshot; or give each change batch a
+     simulated business-effective date inside the sales period and use that as the
+     validity date.
 9. **For the incremental fact (Phase 5).** Every staging model carries `_ingested_at`,
    and the order-grain aggregates carry the latest `_ingested_at` of their rows. The
    four order tables are loaded by separate statements with different times, so the

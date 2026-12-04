@@ -40,10 +40,13 @@ models:
     intermediate:
       # Joins, aggregations and business rules shared by several marts.
       #
-      # Also views by default, for the same reasons: the logic is light, and
-      # the marts that read these models are tables, so each view is computed
-      # once per `dbt build`, when the mart is rebuilt, not on every
-      # dashboard query. A table at this layer would mostly store a second
+      # Also views by default, for the same reasons. A view's query runs
+      # again every time something reads it: once for each test on it and
+      # once for each model built on top of it, on every `dbt build`. That
+      # repeated work is the price, and it is small while the logic is light
+      # (the whole silver layer builds and tests in about 90 seconds). What
+      # views here do NOT cost is dashboard time: dashboards read the marts,
+      # which are tables. A table at this layer would mostly store a second
       # copy of data the mart stores anyway.
       #
       # The other options, and why not:
@@ -54,8 +57,9 @@ models:
       #                over a million rows of static data).
       #   ephemeral    no object in the warehouse at all: dbt pastes the
       #                query into its consumers as a CTE. Rejected because an
-      #                ephemeral model cannot be queried to debug it, and
-      #                every test on it re-runs the whole query inline.
+      #                ephemeral model cannot be queried to debug it or to
+      #                reconcile its numbers, and it is no cheaper than a
+      #                view: the query still runs inside every consumer.
       #   incremental  Phase 5; only worth its complexity on the big fact.
       +materialized: view
       +schema: silver

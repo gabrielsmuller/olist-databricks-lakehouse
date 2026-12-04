@@ -31,8 +31,8 @@
     empty result into null. Case and everything inside the text are kept.
 
     For free text such as review comments. SQL's trim() removes spaces only,
-    and 1,374 review comments end in a line break, which trim() would leave
-    in place. The regex means "whitespace at the start, or whitespace at the
+    and 1,324 review comments in the full dataset end in a line break (1,096
+    of them in the months loaded so far), which trim() would leave in place. The regex means "whitespace at the start, or whitespace at the
     end"; \s covers spaces, tabs and line breaks.
 #}
 {% macro trim_whitespace(column) -%}
