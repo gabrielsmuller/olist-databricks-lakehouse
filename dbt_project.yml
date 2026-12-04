@@ -60,7 +60,8 @@ models:
       #                ephemeral model cannot be queried to debug it or to
       #                reconcile its numbers, and it is no cheaper than a
       #                view: the query still runs inside every consumer.
-      #   incremental  Phase 5b; only worth its complexity on the big fact.
+      #   incremental  only worth its complexity on the one table that
+      #                grows, the fact (see marts below).
       +materialized: view
       +schema: silver
     marts:
@@ -76,9 +77,15 @@ models:
       # (see models/marts/_marts__models.yml) fix the column types.
       #
       # The cost is that a table is only as fresh as the last `dbt build`,
-      # and each build rewrites it in full. At 90k rows that takes seconds.
-      # Phase 5b turns the fact into an incremental model, which adds only the
-      # new rows; that is worth its complexity on the one table that grows.
+      # and each build rewrites it in full. At 100k rows that takes seconds.
+      #
+      # One model overrides this default in its own config() block:
+      # fct_order_items is INCREMENTAL. It is the table that grows with
+      # every landed month, so each run computes only the orders that have
+      # new rows and merges them in. The dimensions and obt_orders stay full
+      # rebuilds: they are small, some of their columns depend on ALL orders
+      # (a customer's order count), and a table that is rebuilt cannot drift
+      # from its sources. See docs/INCREMENTAL.md.
       +materialized: table
       +schema: gold
 

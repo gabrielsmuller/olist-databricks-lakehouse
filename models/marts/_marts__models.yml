@@ -48,8 +48,8 @@ version: 2
 #                                   totals as the staging model it reads, so
 #                                   no join multiplied or dropped anything
 #
-# Numbers in descriptions are for the months landed so far (through 2018-05)
-# unless they say "full dataset".
+# Numbers in descriptions are for the first load (purchases through 2018-05)
+# unless they say "full dataset". More months have landed since.
 
 models:
   - name: dim_date
@@ -547,6 +547,31 @@ models:
       dim_product, dim_seller and (three times) dim_date; additive measures
       for price, freight and the allocated payment. Orders with no items
       have no row here; they are in obt_orders.
+
+      INCREMENTAL: the only model that is not rebuilt in full on every run.
+      Each run recomputes the orders that have a new row in bronze orders,
+      items or payments, and merges them in on order_item_key. Proved equal
+      to a full rebuild by scripts/verify-incremental.ps1; explained in
+      docs/INCREMENTAL.md. A change to its columns needs
+      `dbt build --full-refresh --select fct_order_items+`.
+    # The materialization (incremental, merge, on_schema_change) is set in the
+    # config() block at the top of fct_order_items.sql, next to the SQL it
+    # governs. The contract is set here, next to the columns it lists.
+    #
+    # A contract on an incremental model behaves differently from one on a
+    # table (all observed on this dbt and adapter version, Phase 5b):
+    #   * dbt refuses to parse the project unless on_schema_change is 'fail'
+    #     or 'append_new_columns'.
+    #   * On an incremental run the table is NOT re-created, so the column
+    #     types and the constraints below are whatever the last full build
+    #     made. A column whose type or name no longer matches stops the run
+    #     before anything is written ("schemas are out of sync").
+    #   * not_null is enforced by Delta inside the merge: a null in such a
+    #     column fails the statement and the table is left exactly as it
+    #     was. (A full build is weaker: see "Materialization and contracts"
+    #     in docs/GOLD.md.)
+    #   * --full-refresh replaces the table (create or replace, so the Delta
+    #     history is kept) and applies the constraints again.
     config:
       contract:
         enforced: true
@@ -606,11 +631,13 @@ models:
       # member is still counted correctly, but somebody should look at why
       # its customer, product or seller is missing from the dimension.
       #
-      # This is the test that notices a missing dimension row. The
-      # relationships tests on the three keys cannot fail while the fact is
-      # rebuilt in full, because each key is either read from the dimension
-      # or is the unknown member's; they start to matter in Phase 5b, when
-      # the fact becomes incremental and keeps rows from earlier runs.
+      # This is the test that notices a missing dimension row at the moment
+      # a row is computed. The relationships tests on the three keys guard
+      # something else, and matter because the fact is incremental: a row
+      # stored by an earlier run keeps its key, so if a dimension version's
+      # key later changes (an effective date edited in the seed), the stored
+      # row points at a key that no longer exists. Those tests fail then;
+      # the fix is a full refresh of the fact.
       #
       # With type 2 dimensions there is one more way to get here: a seller
       # or product whose versions leave a GAP on the purchase date matches
@@ -823,21 +850,31 @@ models:
                 min_value: 0
       - name: _items_ingested_at
         data_type: timestamp
-        description: When the item row was written to bronze (UTC).
+        description: >
+          When the item row was written to bronze (UTC). The maximum of this
+          column is the items high-water mark of the incremental load: the
+          next run picks up item rows loaded after it.
         data_tests:
           - not_null
       - name: _orders_ingested_at
         data_type: timestamp
-        description: When the order row was written to bronze (UTC).
+        description: >
+          When the order row was written to bronze (UTC). Its maximum is the
+          orders high-water mark.
       - name: _payments_ingested_at
         data_type: timestamp
-        description: Latest load time among the order's payment rows (UTC). Null with no payment.
+        description: >
+          Latest load time among the order's payment rows (UTC). Null with no
+          payment. Its maximum is the payments high-water mark; a payment
+          that lands after its order's items moves it and causes the whole
+          order to be recomputed.
       - name: _ingested_at
         data_type: timestamp
         description: >
           Latest of the three load times above: when this row last changed.
-          An incremental load must still filter each source by its own
-          column, because the three tables are loaded at different times.
+          A convenience for readers. The incremental load does not use it:
+          each source is compared with its own column, because the three
+          tables are loaded at different times.
         data_tests:
           - not_null
 

@@ -20,9 +20,9 @@
 -- MISSING PARTS. Left joins from orders keep the orders that lack something;
 -- three flags say what an order has:
 --
---   has_items     false for 670 landed orders (775 in the full dataset)
+--   has_items     false for 677 orders landed so far (775 in the full dataset)
 --   has_payment   false for 1 order in the full dataset
---   has_review    false for 669 landed orders (768 in the full dataset)
+--   has_review    false for 695 orders landed so far (768 in the full dataset)
 --
 -- For an order without the part, COUNTS are 0 (it has zero items: that is a
 -- fact) and AMOUNTS and scores are null (there is no basket to value). The
@@ -156,8 +156,10 @@ joined as (
         reviews.review_comment_message is not null as has_review_comment,
         reviews.review_answered_at,
 
-        -- watermarks for incremental loads: one per bronze table feeding the
-        -- row (see fct_order_items), and the latest of them
+        -- load times: one per bronze table feeding the row, and the latest
+        -- of them. fct_order_items uses its own to load incrementally. This
+        -- table is rebuilt in full (docs/INCREMENTAL.md says why), so here
+        -- they are information: "when did this order last change".
         orders._ingested_at as _orders_ingested_at,
         items._ingested_at as _items_ingested_at,
         payments._ingested_at as _payments_ingested_at,

@@ -23,9 +23,14 @@
     `dbt build` runs those first and SKIPS the models downstream of a failed
     test, so the marts are not rebuilt on broken data and no row reaches the
     unknown member. The unknown member only comes into play when the marts
-    are built WITHOUT those tests: `dbt build --select marts`, `dbt run`, or
-    an incremental run in Phase 5b that sees a fact row before its dimension
-    row. It is a safety net for those runs, not the first line of defence.
+    are built WITHOUT those tests: `dbt build --select marts` or `dbt run`.
+    It is a safety net for those runs, not the first line of defence.
+
+    The incremental fact adds a reason to care: a row stored with '-1' stays
+    that way, because later runs only revisit orders with new bronze rows.
+    That is why the fact must be built together with its dimensions
+    (`--select +fct_order_items`), never alone; and why a row that did land
+    on '-1' needs a full refresh of the fact once the dimension is fixed.
 
     In the type 2 dimensions (dim_seller, dim_product) the unknown member is
     one more "version": valid from scd2_first_valid_from() to

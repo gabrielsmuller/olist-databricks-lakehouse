@@ -16,7 +16,7 @@
 -- and freight totals equal the staging totals to the cent.
 --
 -- ORDERS WITH NO ITEMS have no row here: there is no item to describe. They
--- are 670 of the landed orders (775 in the full dataset), mostly unavailable
+-- are 677 of the orders landed so far (775 in the full dataset), mostly unavailable
 -- or canceled. They are all in obt_orders, with item_count = 0.
 --
 -- ORDER-LEVEL VALUES. A value that belongs to the whole order is repeated on
