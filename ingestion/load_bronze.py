@@ -156,11 +156,20 @@ def main() -> int:
     # --only: keep part of the plan. It exists to land a month in stages, the
     # way a real feed misbehaves: the orders file today, the payments file
     # tomorrow. Phase 5b used it to prove that the incremental fact copes with
-    # a month that arrives in pieces (docs/INCREMENTAL.md). It is as safe as
-    # an interrupted run: the files and their names are the same ones a
-    # complete run produces, so running the command again without --only
-    # loads what is missing and skips what is there. Until then bronze holds
-    # an incomplete month.
+    # a month that arrives in pieces (docs/INCREMENTAL.md). The files and
+    # their names are the same ones a complete run produces, so running the
+    # command again without --only loads what is missing and skips what is
+    # there. Until then bronze holds an incomplete month.
+    #
+    # In the order a complete run uses (orders first) that is the state an
+    # interrupted run leaves behind. `--only order_items` BEFORE the month's
+    # orders is a state no interrupted run can produce: items whose order is
+    # not in bronze. Nothing wrong gets stored (in `dbt build` the bronze
+    # relationships test fails and the fact is skipped; in a bare `dbt run`
+    # the missing purchase date is a null in a not-null column and Delta
+    # rejects the merge), but tests/bronze__order_months_are_complete.sql
+    # does not report it, because it starts from the months that have an
+    # orders file. Land the orders first.
     if args.only:
         plan = {table: files for table, files in plan.items() if table in args.only}
         if not plan:

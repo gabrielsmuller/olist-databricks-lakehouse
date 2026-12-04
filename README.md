@@ -73,7 +73,7 @@ python ingestion\load_bronze.py --from 2018-07 --through 2018-07 --skip-dimensio
 dbt build
 ```
 
-`scriptserify-incremental.ps1` proves that the incrementally loaded table equals a
+`scripts\verify-incremental.ps1` proves that the incrementally loaded table equals a
 rebuild from scratch, by row count and by a checksum of every row; it was run after each
 step of landing June 2018 in pieces. Unit tests pin the logic that real data cannot
 (rounding, date boundaries, the incremental branch), and `dbt docs generate` builds a
