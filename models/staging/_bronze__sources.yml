@@ -146,8 +146,19 @@ sources:
             description: Deadline for the seller to hand the item to the carrier.
           - name: price
             description: Item price in BRL, as text.
+            data_tests:
+              # Staging casts amounts to decimal(10, 2), and that cast ROUNDS
+              # extra decimals without an error. This asserts the text has
+              # exactly two, so a value that would be rounded fails here first.
+              - dbt_utils.expression_is_true:
+                  arguments:
+                    expression: "rlike '^[0-9]+[.][0-9]{2}$'"
           - name: freight_value
             description: Freight charged for this item in BRL, as text.
+            data_tests:
+              - dbt_utils.expression_is_true:
+                  arguments:
+                    expression: "rlike '^[0-9]+[.][0-9]{2}$'"
           - name: _ingested_at
             description: When the loader wrote this row (UTC).
             data_tests:
@@ -192,6 +203,11 @@ sources:
             description: Number of instalments chosen.
           - name: payment_value
             description: Amount of this payment in BRL, as text.
+            data_tests:
+              # exactly two decimals; see order_items.price for why
+              - dbt_utils.expression_is_true:
+                  arguments:
+                    expression: "rlike '^[0-9]+[.][0-9]{2}$'"
           - name: _ingested_at
             description: When the loader wrote this row (UTC).
             data_tests:

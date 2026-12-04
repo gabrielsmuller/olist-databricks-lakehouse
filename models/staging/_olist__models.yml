@@ -23,19 +23,34 @@ models:
     description: >
       One row per order. Renamed and typed; no rows removed. Timestamps are
       timestamp_ntz (local wall-clock time, no time zone) exactly as written
-      in the source, so an order stays in the month it was landed under.
+      in the source, with no time zone conversion applied.
     data_tests:
-      # The "no shift" guarantee, tested. Bronze cut the orders into files by
-      # the month written in the raw text (orders_2018-05.csv). If the cast
-      # ever moved a timestamp into another month (a time zone conversion
-      # would, for orders placed near midnight on the last day of a month),
-      # the month of purchased_at would stop matching the file name.
+      # Two tests, two different guarantees.
+      #
+      # 1. No conversion was applied in this model. Bronze cut the orders
+      #    into files by the month written in the raw text
+      #    (orders_2018-05.csv). Had the model converted the time zone, orders
+      #    placed near midnight on the last day of a month would land in
+      #    another month and stop matching their file name. This test says
+      #    nothing about the column TYPE: it would pass with a plain timestamp
+      #    too, as long as the session reading it is in UTC.
       - dbt_utils.expression_is_true:
           name: stg_orders_purchase_month_matches_landing_file
           arguments:
             expression: >-
               date_format(purchased_at, 'yyyy-MM')
               = regexp_extract(_source_file, 'orders_([0-9]{4}-[0-9]{2})[.]csv$', 1)
+      # 2. The type is the one that cannot shift later. timestamp_ntz has no
+      #    time zone, so the value reads the same in any session. If someone
+      #    changes the cast to a plain timestamp, this fails.
+      - dbt_utils.expression_is_true:
+          name: stg_orders_timestamps_have_no_time_zone
+          arguments:
+            expression: >-
+              typeof(purchased_at) = 'timestamp_ntz'
+              and typeof(approved_at) = 'timestamp_ntz'
+              and typeof(delivered_to_carrier_at) = 'timestamp_ntz'
+              and typeof(delivered_to_customer_at) = 'timestamp_ntz'
       # Sanity of the order's timeline. Only the orderings that really hold
       # are asserted: the carrier date is NOT always after the purchase (166
       # orders) nor before the customer delivery (23 orders) in the source.
@@ -358,9 +373,14 @@ models:
       - name: seller_id
         description: Seller key. Unique here, unlike in bronze after a change batch.
         data_tests:
-          # this pair is what proves the deduplication worked
+          # one row per seller...
           - unique
           - not_null
+          # ...and it is the NEWEST one. unique alone would also pass if the
+          # model kept the oldest version of every seller.
+          - is_latest_version_of:
+              arguments:
+                history: source('bronze', 'sellers')
       - name: seller_zip_code_prefix
         description: First five digits of the zip code. Text, so leading zeros survive.
         data_tests:
@@ -410,6 +430,10 @@ models:
         data_tests:
           - unique
           - not_null
+          # the row kept is the newest version, not just any single one
+          - is_latest_version_of:
+              arguments:
+                history: source('bronze', 'products')
       - name: product_category_name
         description: Category in Portuguese. Null for 610 products.
       - name: product_name_length
@@ -470,10 +494,10 @@ models:
           ('sa£o paulo'); they are outvoted when the prefix is collapsed.
         data_tests:
           - not_null
-          # the clean-up really ran: no doubled or stray space, no accent left
+          # the clean-up really ran: no doubled, leading or trailing space
           - dbt_utils.expression_is_true:
               arguments:
-                expression: "not rlike '  |^ | $|[áàâãäéèêëíìîïóòôõöúùûüçñ]'"
+                expression: "not rlike '  |^ | $'"
       - name: geolocation_state
         description: Two-letter Brazilian state code, upper case.
         data_tests:

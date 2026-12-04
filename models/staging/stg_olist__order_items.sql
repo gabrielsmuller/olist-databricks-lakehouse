@@ -4,6 +4,11 @@
 -- Money is decimal(10, 2), not double. A double stores 0.1 only
 -- approximately, so sums of doubles drift by fractions of a cent and stop
 -- reconciling with the source. A decimal is exact.
+--
+-- One thing to know: unlike a cast to a date, a cast to decimal(10, 2) does
+-- not fail on a value it cannot hold exactly. '10.999' becomes 11.00 with no
+-- error. The source has exactly two decimals everywhere, and a test on the
+-- bronze source asserts it, so nothing is rounded here.
 
 with source as (
 

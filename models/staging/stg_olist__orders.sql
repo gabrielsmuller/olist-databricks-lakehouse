@@ -8,10 +8,16 @@
 -- group) orders placed near midnight in a different day or month.
 -- timestamp_ntz stores exactly what the file says and cannot shift.
 --
--- cast() is strict on a SQL warehouse (ANSI mode): a malformed value raises
--- an error instead of silently becoming null, which is what we want here.
--- Because this model is a view, the error appears when something READS the
--- column (a test, or a table built on top), not when the view is created.
+-- Two tests back this up, and they prove different things (see the .yml):
+-- one checks that no conversion was applied here (the month of purchased_at
+-- equals the month in the landing file name); the other checks that the
+-- column type really is timestamp_ntz, which is what protects later readers.
+--
+-- cast() to a timestamp or date is strict on a SQL warehouse (ANSI mode): a
+-- malformed value raises an error instead of silently becoming null, which
+-- is what we want here. Because this model is a view, the error appears when
+-- something READS the column (a test, or a table built on top), not when
+-- the view is created.
 
 with source as (
 
