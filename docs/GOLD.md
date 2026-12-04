@@ -312,9 +312,11 @@ item's product and seller and every order's customer record exist. A plain `dbt 
 runs those first and skips everything downstream of a failed test, so the marts are
 not rebuilt on broken data and the unknown member is never reached. It comes into play
 only when the marts are built without those tests (`dbt build --select marts`,
-`dbt run`). It is a safety net for those runs. Because the fact is incremental, a row
-stored with `'-1'` stays that way until a full refresh, which is one more reason to
-build the fact together with its dimensions. With type 2 dimensions a sale would
+`dbt run`), or when a load commits while a build is running, between the dimension
+and the fact. It is a safety net for those cases. Because the fact is incremental, a
+row stored with `'-1'` would stay that way; the fact therefore recomputes such rows on
+every run, and the next build repairs them
+([INCREMENTAL.md](INCREMENTAL.md#when-a-full-refresh-is-needed)). With type 2 dimensions a sale would
 also land there if its seller's versions left a gap on the purchase date, or if the
 purchase date were null; the range tests on the dimensions and the `not_null` test on
 `purchase_date` fail first.

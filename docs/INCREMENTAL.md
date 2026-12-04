@@ -113,8 +113,14 @@ changed_orders as (
     select order_id from items    where _ingested_at > (items mark)
     union distinct
     select order_id from payments where _ingested_at > (payments mark)
+    union distinct
+    select order_id from this_table where '-1' in (customer_key, product_key, seller_key)
 )
 ```
+
+The fourth list has nothing to do with load times: it brings back orders stored on the
+unknown member, so that they are looked up again
+([below](#when-a-full-refresh-is-needed)). It returns nothing today.
 
 Three ways to choose a mark were considered:
 
@@ -447,7 +453,7 @@ On the 2X-Small warehouse, model run time as dbt reports it:
 |--------------------------|-------------:|-----:|
 | Full build (first run or `--full-refresh`) | 91,231 | 22.5 s |
 | Full build into the empty verify schema | 98,309 | 21.2 s |
-| Incremental, nothing new | 0 | 11.8 to 13.9 s |
+| Incremental, nothing new | 0 | 11.8 to 13.9 s (15.3 s in the one run measured after the fourth branch of the filter was added) |
 | Incremental, a month of items | 7,078 inserted | 14.4 s |
 | Incremental, a month of payments | 7,078 updated | 17.3 s |
 

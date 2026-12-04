@@ -643,10 +643,14 @@ models:
       # or product whose versions leave a GAP on the purchase date matches
       # no version. The range tests on the dimensions fail on that first.
       #
-      # It can only fire when the marts are built without the bronze tests
-      # (`dbt build --select marts`, `dbt run`). In a plain `dbt build` the
+      # It fires when the marts are built without the bronze tests
+      # (`dbt build --select marts`, `dbt run`); in a plain `dbt build` the
       # bronze relationships tests fail first on the same problem and the
-      # marts are skipped. See macros/unknown_key.sql.
+      # marts are skipped. It can also fire for customer_key if bronze is
+      # loaded WHILE a build runs, after dim_customer and before the fact.
+      # Either way the fact recomputes rows holding '-1' on every run, so
+      # the warning goes away with the next build once the dimension has
+      # the row. See macros/unknown_key.sql.
       #
       # '-1' is the value of macros/unknown_key.sql, repeated here because
       # this expression is plain text. Change both together.
