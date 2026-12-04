@@ -64,7 +64,21 @@ models:
       +materialized: view
       +schema: silver
     marts:
-      # What dashboards query: stored as Delta tables so reads are fast.
+      # The star schema and the wide orders table: what dashboards query.
+      #
+      # TABLES, because the trade-off flips at this layer. A mart is read
+      # many times (every chart, every filter change) and built once per
+      # run, so the work is done at build time and reads only scan the
+      # stored result. As views, every dashboard query would re-run the whole
+      # chain underneath: the casts in staging, the aggregations in
+      # intermediate, the window functions that allocate payments. A table
+      # also gives each test a fixed result to check, and lets a contract
+      # (see models/marts/_marts__models.yml) fix the column types.
+      #
+      # The cost is that a table is only as fresh as the last `dbt build`,
+      # and each build rewrites it in full. At 90k rows that takes seconds.
+      # Phase 5 turns the fact into an incremental model, which adds only the
+      # new rows; that is worth its complexity on the one table that grows.
       +materialized: table
       +schema: gold
 

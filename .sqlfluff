@@ -27,6 +27,10 @@ exclude_rules = ST06
 [sqlfluff:templater:jinja]
 apply_dbt_builtins = True
 load_macros_from_path = macros
+# Macros from dbt packages (dbt_utils) are not in macros/, so the templater
+# cannot see them. sqlfluff_libs/ holds small Python stand-ins that render to
+# SQL of the same shape; see the note at the top of sqlfluff_libs/dbt_utils.py.
+library_path = sqlfluff_libs
 
 [sqlfluff:indentation]
 tab_space_size = 4

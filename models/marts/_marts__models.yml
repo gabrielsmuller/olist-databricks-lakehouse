@@ -1,0 +1,1026 @@
+version: 2
+
+# Properties of the gold models: the star schema and the wide orders table.
+#
+# Three kinds of protection are declared here, and they act at different
+# moments.
+#
+# 1. CONTRACTS (config: contract: enforced: true). A contract is a promise
+#    about a model's SHAPE: exactly these columns, with exactly these types.
+#    dbt compares the promise with what the SQL returns BEFORE building the
+#    table, and refuses to build on a mismatch. Marts are what dashboards
+#    read, so a column that silently changes type (a sum widening a decimal,
+#    a timestamp_ntz turned into a timestamp that shifts with the session's
+#    time zone) or disappears would break things far from here. That is the
+#    protection a contract adds over tests, which only run after the table
+#    exists. The price: every column must be listed with its data_type, and
+#    adding a column means editing this file too. Silver has no contracts
+#    because its models are views that only other models read.
+#
+# 2. CONSTRAINTS, which a contract makes possible. Two kinds are used:
+#      not_null      ENFORCED by Delta, but AFTER the table is rebuilt.
+#                    dbt-databricks first runs "create or replace table ...
+#                    as select" and only then "alter table ... set not null".
+#                    If the new data holds a null in such a column, the
+#                    ALTER fails and dbt reports an error, but the table has
+#                    ALREADY been replaced: it now holds the new rows, nulls
+#                    included, and has lost its not_null and key constraints.
+#                    (Tried on a throwaway model with dbt-databricks 1.13.1.)
+#                    In a `dbt build` the model's tests and everything
+#                    downstream are skipped, so the damage does not spread.
+#                    Recovery: fix the cause and build again, or put the old
+#                    data back with Delta time travel:
+#                      restore table <name> to version as of <n>
+#                    (describe history <name> lists the versions).
+#                    So a type or column mismatch is stopped BEFORE anything
+#                    is written; a null in a not_null column is not.
+#      primary_key,  INFORMATIONAL on Databricks: recorded in Unity Catalog,
+#      foreign_key   shown in Catalog Explorer's diagram and used by BI tools
+#                    to suggest joins, but NOT checked. Databricks would
+#                    accept a duplicate key. So they document the design, and
+#                    the tests below are what proves it.
+#
+# 3. TESTS, which check the DATA after each build:
+#      unique + not_null on a key   the model has the grain it claims
+#      relationships                every key in the fact exists in its
+#                                   dimension (what a foreign key means)
+#      row counts and sum_matches   the fact has the same rows and the same
+#                                   totals as the staging model it reads, so
+#                                   no join multiplied or dropped anything
+#
+# Numbers in descriptions are for the months landed so far (through 2018-05)
+# unless they say "full dataset".
+
+models:
+  - name: dim_date
+    description: >
+      One row per calendar day, 2016-01-01 to 2020-12-31. Grain: date_day.
+      Generated in SQL, not read from a source, so it has no gaps. The fact
+      refers to it once per role (purchase, delivery, estimate): a
+      role-playing dimension. The key is the date itself.
+    config:
+      contract:
+        enforced: true
+    # Every attribute below has a not_null test. They look redundant on a
+    # generated table, and they are not: Spark's date functions return NULL
+    # for an argument they do not understand instead of failing, and the
+    # contract only checks types. A whole column of nulls passed the
+    # contract once (see the note on quarter_start_date in dim_date.sql).
+    # tests/dim_date__known_dates.sql goes one step further and compares a
+    # few days with values worked out by hand.
+    columns:
+      - name: date_day
+        data_type: date
+        description: The calendar day. Primary key; what the fact's date columns point at.
+        constraints:
+          - type: not_null
+          - type: primary_key
+            name: dim_date_pk
+            warn_unenforced: false
+        data_tests:
+          - unique
+          - not_null
+          # no day is missing: each row is exactly one day after the one
+          # before. A gap would make a fact row's date fail to join.
+          - dbt_utils.sequential_values:
+              arguments:
+                interval: 1
+                datepart: day
+      - name: year_number
+        data_type: int
+        description: Calendar year, such as 2018.
+        data_tests:
+          - not_null
+      - name: quarter_number
+        data_type: int
+        description: Quarter of the year, 1 to 4.
+        data_tests:
+          - not_null
+      - name: month_number
+        data_type: int
+        description: Month of the year, 1 to 12.
+        data_tests:
+          - not_null
+      - name: month_name
+        data_type: string
+        description: Month name in English (January). Sort by month_number, not by this.
+        data_tests:
+          - not_null
+      - name: month_label
+        data_type: string
+        description: "Year and month as text, '2018-05'. Sorts correctly; good as a chart label."
+        data_tests:
+          - not_null
+      - name: quarter_label
+        data_type: string
+        description: "Year and quarter as text, '2018-Q2'."
+        data_tests:
+          - not_null
+      - name: month_start_date
+        data_type: date
+        description: First day of the month. A real date, so a chart axis treats it as time.
+        data_tests:
+          - not_null
+      - name: quarter_start_date
+        data_type: date
+        description: First day of the quarter.
+        data_tests:
+          - not_null
+      - name: year_start_date
+        data_type: date
+        description: First day of the year.
+        data_tests:
+          - not_null
+      - name: iso_year_number
+        data_type: int
+        description: >
+          The year the day's ISO week belongs to. Differs from year_number
+          for a few days around 1 January: 2017-01-01 is in ISO year 2016.
+          Group iso_week_number together with THIS column, never with
+          year_number.
+        data_tests:
+          - not_null
+      - name: iso_week_number
+        data_type: int
+        description: >
+          ISO week of the year, 1 to 53. Weeks start on Monday; week 1 holds
+          the year's first Thursday, so the first days of January can belong
+          to week 52 or 53 of the previous ISO year. Only meaningful together
+          with iso_year_number.
+        data_tests:
+          - not_null
+      - name: week_start_date
+        data_type: date
+        description: >
+          Monday of the day's ISO week. The simplest way to group by week:
+          one value per week, unambiguous across year ends, and a real date.
+        data_tests:
+          - not_null
+      - name: day_of_month
+        data_type: int
+        description: Day of the month, 1 to 31.
+        data_tests:
+          - not_null
+      - name: day_of_year
+        data_type: int
+        description: Day of the year, 1 to 366.
+        data_tests:
+          - not_null
+      - name: day_of_week_number
+        data_type: int
+        description: ISO day of the week, 1 = Monday to 7 = Sunday.
+        data_tests:
+          - not_null
+      - name: day_name
+        data_type: string
+        description: Day name in English (Monday). Sort by day_of_week_number.
+        data_tests:
+          - not_null
+      - name: is_weekend
+        data_type: boolean
+        description: True on Saturday and Sunday.
+        data_tests:
+          - not_null
+
+  - name: dim_customer
+    description: >
+      One row per person with at least one landed order, plus one "unknown"
+      row. Grain: customer_key (a hash of customer_unique_id). The address
+      is the one on the person's most recent order; the address of each
+      individual order is on obt_orders.
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      # one row per person, plus the unknown member: nothing multiplied by
+      # the geolocation join, nobody dropped
+      - row_count_matches:
+          arguments:
+            to: ref('int_customers__unique_customers')
+            added_rows: 1
+    columns:
+      - name: customer_key
+        data_type: string
+        description: >
+          Surrogate key: md5 hash of customer_unique_id, built with
+          dbt_utils.generate_surrogate_key. '-1' for the unknown member.
+        constraints:
+          - type: not_null
+          - type: primary_key
+            name: dim_customer_pk
+            warn_unenforced: false
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_unique_id
+        data_type: string
+        description: >
+          Natural key: the person, as identified by the source. NOT the
+          per-order customer_id. 'unknown' for the unknown member.
+        constraints:
+          - type: not_null
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_zip_code_prefix
+        data_type: string
+        description: First five digits of the zip code on the person's most recent order. Text.
+      - name: customer_city
+        data_type: string
+        description: >
+          City for reporting: the zip prefix's city in the geolocation lookup
+          when the prefix is there, else as written on the most recent order.
+          Lower-case, no accents.
+        data_tests:
+          - not_null
+      - name: customer_state
+        data_type: string
+        description: >
+          Two-letter state for reporting, by the same rule as customer_city.
+          'unknown' for the unknown member.
+        data_tests:
+          - not_null
+      - name: customer_city_as_given
+        data_type: string
+        description: City exactly as silver has it for the person's most recent order.
+      - name: customer_state_as_given
+        data_type: string
+        description: State exactly as silver has it for the person's most recent order.
+      - name: has_geolocation
+        data_type: boolean
+        description: >
+          True when the zip prefix is in the geolocation lookup. When false,
+          city and state are the ones written on the order.
+      - name: latitude
+        data_type: double
+        description: >
+          Median latitude of the zip prefix. Null without geolocation. Rough
+          for prefixes with very few points: fine for a map, not for distances.
+      - name: longitude
+        data_type: double
+        description: Median longitude of the zip prefix. Null with latitude.
+      - name: order_count
+        data_type: int
+        description: >
+          Landed orders placed by the person, of any status. Changes as
+          orders land. 0 for the unknown member.
+        data_tests:
+          - not_null
+          # every landed order belongs to exactly one person in the dimension
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__orders')
+                to_expression: "1"
+      - name: is_repeat_customer
+        data_type: boolean
+        description: True when the person has more than one landed order.
+      - name: first_purchase_date
+        data_type: date
+        description: Day of the person's first landed order.
+      - name: last_purchase_date
+        data_type: date
+        description: Day of the person's most recent landed order.
+
+  - name: dim_product
+    description: >
+      One row per product, plus one "unknown" row. Grain: product_key (a
+      hash of product_id). Current attributes only (type 1): every sale is
+      reported under the product's present category.
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - row_count_matches:
+          arguments:
+            to: ref('int_products__with_category')
+            added_rows: 1
+    columns:
+      - name: product_key
+        data_type: string
+        description: >
+          Surrogate key: md5 hash of product_id, built with
+          dbt_utils.generate_surrogate_key. '-1' for the unknown member. In
+          Phase 5 it becomes one key per VERSION of a product.
+        constraints:
+          - type: not_null
+          - type: primary_key
+            name: dim_product_pk
+            warn_unenforced: false
+        data_tests:
+          - unique
+          - not_null
+      - name: product_id
+        data_type: string
+        description: >
+          Natural key from the source. Unique today; it will repeat once
+          history is kept. 'unknown' for the unknown member.
+        constraints:
+          - type: not_null
+        data_tests:
+          - unique
+          - not_null
+      - name: product_category
+        data_type: string
+        description: >
+          Category for reporting, never null: the English name; the
+          Portuguese name for the 2 categories with no translation;
+          'unknown' when the product has no category.
+        data_tests:
+          - not_null
+      - name: product_category_name
+        data_type: string
+        description: Category in Portuguese, as in the source. Null when the product has none.
+      - name: has_category_translation
+        data_type: boolean
+        description: True when product_category is a real English name from the translation table.
+      - name: product_name_length
+        data_type: int
+        description: Number of characters in the product's name (the name itself is not published).
+      - name: product_description_length
+        data_type: int
+        description: Number of characters in the product's description.
+      - name: product_photos_count
+        data_type: int
+        description: Number of photos in the listing.
+      - name: product_weight_g
+        data_type: int
+        description: Weight in grams.
+      - name: product_length_cm
+        data_type: int
+        description: Package length in centimetres.
+      - name: product_height_cm
+        data_type: int
+        description: Package height in centimetres.
+      - name: product_width_cm
+        data_type: int
+        description: Package width in centimetres.
+      - name: _ingested_at
+        data_type: timestamp
+        description: >
+          When the product's current version was written to bronze (UTC).
+          Moves when a change batch lands a new version.
+      - name: _source_file
+        data_type: string
+        description: Bronze landing file of the current version; tells a change batch from the first load.
+
+  - name: dim_seller
+    description: >
+      One row per seller, plus one "unknown" row. Grain: seller_key (a hash
+      of seller_id). Current attributes only (type 1): every sale is
+      reported under the seller's present address. City and state are taken
+      from the zip prefix, because the typed values are wrong for some
+      sellers.
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - row_count_matches:
+          arguments:
+            to: ref('stg_olist__sellers')
+            added_rows: 1
+    columns:
+      - name: seller_key
+        data_type: string
+        description: >
+          Surrogate key: md5 hash of seller_id, built with
+          dbt_utils.generate_surrogate_key. '-1' for the unknown member. In
+          Phase 5 it becomes one key per VERSION of a seller.
+        constraints:
+          - type: not_null
+          - type: primary_key
+            name: dim_seller_pk
+            warn_unenforced: false
+        data_tests:
+          - unique
+          - not_null
+      - name: seller_id
+        data_type: string
+        description: >
+          Natural key from the source. Unique today; it will repeat once
+          history is kept. 'unknown' for the unknown member.
+        constraints:
+          - type: not_null
+        data_tests:
+          - unique
+          - not_null
+      - name: seller_zip_code_prefix
+        data_type: string
+        description: First five digits of the seller's zip code. Text.
+      - name: seller_city
+        data_type: string
+        description: >
+          City for reporting: the zip prefix's city in the geolocation lookup
+          when the prefix is there, else as the seller typed it.
+        data_tests:
+          - not_null
+      - name: seller_state
+        data_type: string
+        description: >
+          Two-letter state for reporting, by the same rule. Use this for
+          "sales by seller state". Differs from seller_state_as_given for the
+          sellers whose typed state is not the state of their zip code.
+        data_tests:
+          - not_null
+      - name: seller_city_as_given
+        data_type: string
+        description: City as the seller typed it (cleaned of case and accents only). Free text.
+      - name: seller_state_as_given
+        data_type: string
+        description: State as given in the source, not corrected.
+      - name: has_geolocation
+        data_type: boolean
+        description: >
+          True when the zip prefix is in the geolocation lookup. False for a
+          few sellers, whose city and state are then the typed ones.
+      - name: latitude
+        data_type: double
+        description: Median latitude of the zip prefix. Null without geolocation.
+      - name: longitude
+        data_type: double
+        description: Median longitude of the zip prefix. Null with latitude.
+      - name: _ingested_at
+        data_type: timestamp
+        description: >
+          When the seller's current version was written to bronze (UTC).
+          Moves when a change batch lands a new version.
+      - name: _source_file
+        data_type: string
+        description: Bronze landing file of the current version; tells a change batch from the first load.
+
+  - name: fct_order_items
+    description: >
+      One row per item of an order. Grain: (order_id, order_item_number),
+      with order_item_key as a single-column key. Keys to dim_customer,
+      dim_product, dim_seller and (three times) dim_date; additive measures
+      for price, freight and the allocated payment. Orders with no items
+      have no row here; they are in obt_orders.
+    config:
+      contract:
+        enforced: true
+    # Informational foreign keys: they draw the star in Catalog Explorer.
+    # The relationships tests further down are what checks them.
+    constraints:
+      - type: foreign_key
+        name: fct_order_items_customer_key_fk
+        columns: [customer_key]
+        to: ref('dim_customer')
+        to_columns: [customer_key]
+        warn_unenforced: false
+      - type: foreign_key
+        name: fct_order_items_product_key_fk
+        columns: [product_key]
+        to: ref('dim_product')
+        to_columns: [product_key]
+        warn_unenforced: false
+      - type: foreign_key
+        name: fct_order_items_seller_key_fk
+        columns: [seller_key]
+        to: ref('dim_seller')
+        to_columns: [seller_key]
+        warn_unenforced: false
+      - type: foreign_key
+        name: fct_order_items_purchase_date_fk
+        columns: [purchase_date]
+        to: ref('dim_date')
+        to_columns: [date_day]
+        warn_unenforced: false
+      - type: foreign_key
+        name: fct_order_items_delivered_date_fk
+        columns: [delivered_date]
+        to: ref('dim_date')
+        to_columns: [date_day]
+        warn_unenforced: false
+      - type: foreign_key
+        name: fct_order_items_estimated_delivery_date_fk
+        columns: [estimated_delivery_date]
+        to: ref('dim_date')
+        to_columns: [date_day]
+        warn_unenforced: false
+    data_tests:
+      # NO FAN-OUT, part 1: exactly the rows of the staging items model. A
+      # join that multiplied rows would add some; an inner join to a missing
+      # parent would lose some.
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: ref('stg_olist__order_items')
+      # the grain, stated on the two columns that define it
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - order_id
+              - order_item_number
+      # A WARNING, not a failure: a fact row that points at the unknown
+      # member is still counted correctly, but somebody should look at why
+      # its customer, product or seller is missing from the dimension.
+      #
+      # This is the test that notices a missing dimension row. The
+      # relationships tests on the three keys cannot fail while the fact is
+      # rebuilt in full, because each key is either read from the dimension
+      # or is the unknown member's; they start to matter in Phase 5, when
+      # the fact keeps rows from earlier runs.
+      #
+      # It can only fire when the marts are built without the bronze tests
+      # (`dbt build --select marts`, `dbt run`). In a plain `dbt build` the
+      # bronze relationships tests fail first on the same problem and the
+      # marts are skipped. See macros/unknown_key.sql.
+      #
+      # '-1' is the value of macros/unknown_key.sql, repeated here because
+      # this expression is plain text. Change both together.
+      - dbt_utils.expression_is_true:
+          name: fct_order_items_has_no_unknown_members
+          arguments:
+            expression: "customer_key != '-1' and product_key != '-1' and seller_key != '-1'"
+          config:
+            severity: warn
+    columns:
+      - name: order_item_key
+        data_type: string
+        description: >
+          Surrogate key of the row: md5 hash of order_id and
+          order_item_number, built with dbt_utils.generate_surrogate_key.
+        constraints:
+          - type: not_null
+          - type: primary_key
+            name: fct_order_items_pk
+            warn_unenforced: false
+        data_tests:
+          - unique
+          - not_null
+      - name: order_id
+        data_type: string
+        description: >
+          The order. A degenerate dimension: an identifier kept on the fact
+          with no dimension table of its own. Joins to obt_orders.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('obt_orders')
+                field: order_id
+      - name: order_item_number
+        data_type: int
+        description: Position of the item within its order (1, 2, 3...).
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+      - name: customer_key
+        data_type: string
+        description: >
+          Key to dim_customer: the PERSON who placed the order, found through
+          the order's customer_id. '-1' (unknown member) if the person is not
+          in the dimension.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_key
+      - name: product_key
+        data_type: string
+        description: Key to dim_product. '-1' if the product is not in the dimension.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_key
+      - name: seller_key
+        data_type: string
+        description: Key to dim_seller. '-1' if the seller is not in the dimension.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_seller')
+                field: seller_key
+      - name: purchase_date
+        data_type: date
+        description: >
+          Day the order was placed (local date, no time zone conversion).
+          Key to dim_date in the "purchase" role.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: delivered_date
+        data_type: date
+        description: >
+          Day the customer received the order. Key to dim_date in the
+          "delivery" role. NULLABLE on purpose: filled only when the order is
+          delivered and has a delivery date, null for orders in transit,
+          canceled or unavailable. A relationships test skips nulls, so it
+          checks every date that is present.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: estimated_delivery_date
+        data_type: date
+        description: >
+          Delivery day promised at purchase. Key to dim_date in the
+          "estimate" role. Filled for every order.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: customer_unique_id
+        data_type: string
+        description: Natural key of the person, kept for tracing.
+      - name: product_id
+        data_type: string
+        description: Natural key of the product. Phase 5 uses it to find the product's version.
+        constraints:
+          - type: not_null
+      - name: seller_id
+        data_type: string
+        description: Natural key of the seller. Phase 5 uses it to find the seller's version.
+        constraints:
+          - type: not_null
+      - name: order_status
+        data_type: string
+        description: >
+          Status of the order the item belongs to. Items of canceled and
+          unavailable orders ARE in this table; filter on this column when a
+          report should leave them out.
+      - name: purchased_at
+        data_type: timestamp_ntz
+        description: When the order was placed (local time, no time zone).
+      - name: shipping_limit_at
+        data_type: timestamp_ntz
+        description: Deadline for the seller to hand this item to the carrier.
+      - name: item_price
+        data_type: decimal(10, 2)
+        description: Price of the item in BRL, freight excluded. Additive.
+        data_tests:
+          - not_null
+          # NO FAN-OUT, part 2: the money is the same as in staging, to the cent
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_items')
+                to_expression: item_price
+      - name: freight_value
+        data_type: decimal(10, 2)
+        description: Freight charged for this item in BRL. Additive.
+        data_tests:
+          - not_null
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_items')
+                to_expression: freight_value
+      - name: item_total_value
+        data_type: decimal(10, 2)
+        description: >
+          item_price + freight_value. Additive. This is the "sales" figure of
+          the project, and the weight used to allocate the payment.
+        data_tests:
+          # the fact and the wide table tell the same story
+          - sum_matches:
+              arguments:
+                to: ref('obt_orders')
+                to_expression: total_order_value
+      - name: allocated_payment_value
+        data_type: decimal(10, 2)
+        description: >
+          The item's share of what was paid for its order, in BRL: the
+          order's total payment split in proportion to item_total_value, with
+          rounding arranged so the items of an order add up to the order's
+          payment exactly. Additive. Null when the order has no payment row.
+          Payments of orders with NO items are not here (there is no item to
+          carry them); the complete payment total is on obt_orders. Proved by
+          the singular test in
+          tests/fct_order_items__allocated_payment_adds_up_to_order.sql.
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: _items_ingested_at
+        data_type: timestamp
+        description: When the item row was written to bronze (UTC).
+        data_tests:
+          - not_null
+      - name: _orders_ingested_at
+        data_type: timestamp
+        description: When the order row was written to bronze (UTC).
+      - name: _payments_ingested_at
+        data_type: timestamp
+        description: Latest load time among the order's payment rows (UTC). Null with no payment.
+      - name: _ingested_at
+        data_type: timestamp
+        description: >
+          Latest of the three load times above: when this row last changed.
+          An incremental load must still filter each source by its own
+          column, because the three tables are loaded at different times.
+        data_tests:
+          - not_null
+
+  - name: obt_orders
+    description: >
+      One row per order, every order. Grain: order_id. The wide table for
+      dashboards: dates, delivery measures, item totals, payment totals and
+      the review, already joined. Every measure is at order grain, so sums
+      and averages over this table are correct as they stand. No product or
+      seller columns, because an order can have several of each.
+    config:
+      contract:
+        enforced: true
+    constraints:
+      - type: foreign_key
+        name: obt_orders_customer_key_fk
+        columns: [customer_key]
+        to: ref('dim_customer')
+        to_columns: [customer_key]
+        warn_unenforced: false
+      - type: foreign_key
+        name: obt_orders_purchase_date_fk
+        columns: [purchase_date]
+        to: ref('dim_date')
+        to_columns: [date_day]
+        warn_unenforced: false
+      - type: foreign_key
+        name: obt_orders_delivered_date_fk
+        columns: [delivered_date]
+        to: ref('dim_date')
+        to_columns: [date_day]
+        warn_unenforced: false
+      - type: foreign_key
+        name: obt_orders_estimated_delivery_date_fk
+        columns: [estimated_delivery_date]
+        to: ref('dim_date')
+        to_columns: [date_day]
+        warn_unenforced: false
+    data_tests:
+      # every order, once: no left join multiplied or dropped a row
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: ref('stg_olist__orders')
+    columns:
+      - name: order_id
+        data_type: string
+        description: Order key.
+        constraints:
+          - type: not_null
+          - type: primary_key
+            name: obt_orders_pk
+            warn_unenforced: false
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_id
+        data_type: string
+        description: The order's customer record in the source. One per order; not a person.
+      - name: customer_unique_id
+        data_type: string
+        description: The person who placed the order.
+      - name: customer_key
+        data_type: string
+        description: Key to dim_customer (the person). '-1' if the person is not in the dimension.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_key
+      - name: order_status
+        data_type: string
+        description: >
+          Where the order is in its life cycle: created, approved, invoiced,
+          processing, shipped, delivered, unavailable or canceled.
+      - name: purchased_at
+        data_type: timestamp_ntz
+        description: When the order was placed (local time, no time zone).
+      - name: purchase_date
+        data_type: date
+        description: Day the order was placed. Joins to dim_date.date_day.
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: purchase_month
+        data_type: date
+        description: First day of the month the order was placed in. Group by this for monthly charts.
+      - name: approved_at
+        data_type: timestamp_ntz
+        description: When payment was approved. Null for a few orders.
+      - name: delivered_to_customer_at
+        data_type: timestamp_ntz
+        description: >
+          When the customer received the order, as in the source. Present on
+          a few canceled orders too; use delivered_date and the flags for
+          analysis.
+      - name: delivered_date
+        data_type: date
+        description: >
+          Day of delivery, filled only when has_delivery_measures. Null
+          otherwise. Joins to dim_date.date_day.
+        data_tests:
+          # The fact has the same test, but only for orders WITH items. This
+          # one also covers the orders that have none.
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: estimated_delivery_date
+        data_type: date
+        description: Delivery day promised at purchase. Joins to dim_date.date_day.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: is_delivered
+        data_type: boolean
+        description: True when order_status is delivered. Use it to count delivered orders.
+      - name: has_delivery_measures
+        data_type: boolean
+        description: >
+          True when the order is delivered AND has a delivery date: exactly
+          the orders for which the delivery measures are filled. The
+          denominator of a late rate.
+      - name: days_to_deliver
+        data_type: int
+        description: >
+          Calendar days from purchase to delivery. Null unless
+          has_delivery_measures, so avg() covers measured orders only.
+      - name: estimated_days_to_deliver
+        data_type: int
+        description: Calendar days from purchase to the promised date. Filled for every order.
+      - name: delivery_delay_days
+        data_type: int
+        description: >
+          Delivery date minus promised date. Positive = late, 0 = on the
+          day, negative = early. Null unless has_delivery_measures.
+      - name: is_late
+        data_type: boolean
+        description: >
+          True when delivered after the promised DATE. Null unless
+          has_delivery_measures. Late rate = count_if(is_late) /
+          count_if(has_delivery_measures).
+      - name: customer_zip_code_prefix
+        data_type: string
+        description: Zip prefix this order was shipped to.
+      - name: customer_city
+        data_type: string
+        description: >
+          City this order was shipped to: from the zip prefix lookup when the
+          prefix is there, else as written on the order.
+      - name: customer_state
+        data_type: string
+        description: >
+          State this order was shipped to, by the same rule. Use it for
+          "sales by destination state"; dim_customer has the person's LATEST
+          state instead.
+      - name: has_items
+        data_type: boolean
+        description: False for orders with no item rows (mostly unavailable or canceled).
+      - name: item_count
+        data_type: int
+        description: Number of items in the order. 0 when it has none.
+        data_tests:
+          - not_null
+          # every staging item is counted in exactly one order
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_items')
+                to_expression: "1"
+      - name: distinct_product_count
+        data_type: int
+        description: Number of different products in the order. 0 when it has no items.
+      - name: distinct_seller_count
+        data_type: int
+        description: Number of different sellers fulfilling the order. 0 when it has no items.
+      - name: total_item_price
+        data_type: decimal(12, 2)
+        description: Sum of the order's item prices in BRL. Null when the order has no items.
+        data_tests:
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_items')
+                to_expression: item_price
+      - name: total_freight_value
+        data_type: decimal(12, 2)
+        description: Sum of the order's freight in BRL. Null when the order has no items.
+        data_tests:
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_items')
+                to_expression: freight_value
+      - name: total_order_value
+        data_type: decimal(12, 2)
+        description: >
+          total_item_price + total_freight_value: the project's "sales"
+          figure. Null when the order has no items, so an average is over
+          orders that have a basket.
+      - name: has_payment
+        data_type: boolean
+        description: False for an order with no payment row (1 in the full dataset).
+      - name: payment_count
+        data_type: int
+        description: Number of payment rows of the order. 0 when it has none.
+        data_tests:
+          - not_null
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_payments')
+                to_expression: "1"
+      - name: total_payment_value
+        data_type: decimal(12, 2)
+        description: >
+          Everything paid for the order, in BRL. Null without a payment row.
+          Not always equal to total_order_value (instalment interest,
+          vouchers); orders with no items usually still have a payment.
+        data_tests:
+          # the payments trap, closed: the full staging total, counted once
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_payments')
+                to_expression: payment_value
+      - name: credit_card_payment_value
+        data_type: decimal(12, 2)
+        description: Part of the payment made by credit card. 0 when none; null without a payment row.
+      - name: boleto_payment_value
+        data_type: decimal(12, 2)
+        description: Part paid by boleto (a Brazilian bank slip).
+      - name: voucher_payment_value
+        data_type: decimal(12, 2)
+        description: Part paid with vouchers.
+      - name: debit_card_payment_value
+        data_type: decimal(12, 2)
+        description: Part paid by debit card.
+      - name: primary_payment_type
+        data_type: string
+        description: >
+          The payment type that paid the largest share of the order. A label
+          for grouping; the *_payment_value columns are the full split.
+      - name: max_payment_installments
+        data_type: int
+        description: Highest number of instalments among the order's payments.
+      - name: has_review
+        data_type: boolean
+        description: False for orders with no review.
+      - name: review_count
+        data_type: int
+        description: Number of reviews the order has in staging (0 to 3).
+        data_tests:
+          - not_null
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_reviews')
+                to_expression: "1"
+      - name: review_score
+        data_type: int
+        description: >
+          Score of the order's review, 1 (worst) to 5 (best); of the review
+          answered last when there are several. Null without a review, so
+          avg() is over reviewed orders.
+      - name: has_review_comment
+        data_type: boolean
+        description: True when the kept review has a written message.
+      - name: review_answered_at
+        data_type: timestamp_ntz
+        description: When the kept review was answered.
+      - name: _orders_ingested_at
+        data_type: timestamp
+        description: When the order row was written to bronze (UTC).
+        data_tests:
+          - not_null
+      - name: _items_ingested_at
+        data_type: timestamp
+        description: Latest load time among the order's item rows (UTC). Null with no items.
+      - name: _payments_ingested_at
+        data_type: timestamp
+        description: Latest load time among the order's payment rows (UTC). Null with no payment.
+      - name: _reviews_ingested_at
+        data_type: timestamp
+        description: Load time of the kept review row (UTC). Null with no review.
+      - name: _ingested_at
+        data_type: timestamp
+        description: >
+          Latest of the four load times above: when this row last changed. A
+          review that lands after its order moves it forward.
+        data_tests:
+          - not_null
