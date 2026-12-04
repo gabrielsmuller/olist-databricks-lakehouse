@@ -50,13 +50,30 @@ calendar as (
 
         -- first day of the month / quarter / year: a real date, so a chart
         -- axis treats it as time and not as a category
+        --
+        -- The unit must be spelled 'QUARTER'. trunc() does not fail on a unit
+        -- it does not know: it returns null. 'Q' is not a unit on Databricks,
+        -- and an earlier version of this model that used it produced a column
+        -- of nulls that the contract let through, because a contract checks a
+        -- column's type and not its values. The not_null tests and the
+        -- known-dates test on this model are there for that reason.
         cast(trunc(date_day, 'MM') as date) as month_start_date,
-        cast(trunc(date_day, 'Q') as date) as quarter_start_date,
+        cast(trunc(date_day, 'QUARTER') as date) as quarter_start_date,
         cast(trunc(date_day, 'YEAR') as date) as year_start_date,
 
         -- ISO week: weeks start on Monday, and week 1 is the week holding the
-        -- year's first Thursday. So 2017-01-01 (a Sunday) is in week 52.
+        -- year's first Thursday. So a week can straddle two calendar years,
+        -- and it belongs as a whole to ONE ISO year: 2017-01-01 (a Sunday) is
+        -- in week 52 of ISO year 2016.
+        --
+        -- That is why iso_year_number exists. Grouping by year_number and
+        -- iso_week_number would put 2017-01-01 in "2017, week 52", next to
+        -- the last days of December 2017. ALWAYS group iso_week_number
+        -- together with iso_year_number, or simply group by week_start_date
+        -- (the Monday of the week), which is unambiguous and sorts as time.
+        cast(extract(yearofweek from date_day) as int) as iso_year_number,
         weekofyear(date_day) as iso_week_number,
+        cast(trunc(date_day, 'WEEK') as date) as week_start_date,
 
         dayofmonth(date_day) as day_of_month,
         dayofyear(date_day) as day_of_year,
