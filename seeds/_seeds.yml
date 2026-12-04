@@ -37,8 +37,11 @@ seeds:
       rows would still point at the version that was valid before.
 
       ADDING A BATCH. Apply it to bronze, add its row here, and build. A
-      batch file in bronze with no row here fails a relationships test on
-      the staging version models, so it cannot be forgotten silently.
+      batch file in bronze with no row here fails
+      tests/change_batches__match_bronze_batches.sql (and a relationships
+      test on each staging version model), so it cannot be forgotten
+      silently. The same test fails on a row here for a batch that was
+      never applied.
     config:
       column_types:
         batch_number: int

@@ -350,6 +350,19 @@ models:
           # the open end, with exactly one current row
           # (tests/generic/validity_covers_all_time.sql)
           - validity_covers_all_time
+          # "Current" is defined twice in this project: is_current here is
+          # the version with the highest batch number, while
+          # stg_olist__sellers and the snapshot take the row with the latest
+          # _ingested_at. This test fails if the two ever disagree for a
+          # seller, for example because a batch file was loaded after a
+          # higher-numbered one. `where` restricts it to the current rows;
+          # is_latest_version_of then checks that each one carries the
+          # newest _ingested_at bronze has for its id.
+          - is_latest_version_of:
+              arguments:
+                history: source('bronze', 'sellers')
+              config:
+                where: "is_current"
       - name: version_number
         description: 1 for the seller's first version, 2 for the next, in batch order.
         data_tests:
@@ -421,6 +434,13 @@ models:
         data_tests:
           - not_null
           - validity_covers_all_time
+          # is_current (highest batch number) is the row that arrived last
+          # (see int_sellers__versioned.seller_id)
+          - is_latest_version_of:
+              arguments:
+                history: source('bronze', 'products')
+              config:
+                where: "is_current"
       - name: version_number
         description: 1 for the product's first version, 2 for the next, in batch order.
         data_tests:

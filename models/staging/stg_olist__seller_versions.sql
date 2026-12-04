@@ -26,10 +26,22 @@
 -- row in batch 1) and what joins a version to the date it took effect
 -- (seeds/change_batches.csv).
 --
--- Why not order by _ingested_at: it would work today, but it is a property
--- of how the loader happened to run. If bronze were ever reloaded from the
--- landing files in one go, every file could share one load time. The batch
--- number is part of the data's name and survives a reload.
+-- Why the versions are ordered by batch number and not by _ingested_at: the
+-- batch number is the order of the changes in the business (batch 2 comes
+-- after batch 1, whatever the loader did), and it is what the effective
+-- dates in the seed are attached to. _ingested_at only says when a row
+-- happened to be loaded.
+--
+-- That does not make the project independent of load times. The
+-- current-version models and the snapshots still pick "the row with the
+-- latest _ingested_at", and the snapshot agreement test pairs snapshot rows
+-- with bronze rows by _ingested_at. If bronze were rebuilt from the landing
+-- files in one statement, every file would share one load time: the
+-- dimensions would come out the same, but the existing snapshots would no
+-- longer pair with bronze and that test would report differences that are
+-- not real. After such a reload the snapshot tables would have to be
+-- rebuilt too. A test on int_sellers__versioned checks that "highest batch
+-- number" and "latest _ingested_at" name the same row for every seller.
 --
 -- The backslash is doubled because this is a SQL string literal: '\\d+' in
 -- SQL is the regex \d+ (one or more digits).

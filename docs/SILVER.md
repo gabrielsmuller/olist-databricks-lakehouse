@@ -252,13 +252,13 @@ out.
 
 ## Tests
 
-`dbt build --select staging intermediate` runs 262 tests (counted with `dbt ls` after
+`dbt build --select staging intermediate` runs 265 tests (counted with `dbt ls` after
 Phase 5a, which added the four version models; they and the seed `change_batches` that
 dates the versions are described in [GOLD.md](GOLD.md#history-type-2-dimensions)):
 
-- **176 on the 20 silver models** (105 on staging, 71 on intermediate);
-- **18 defined elsewhere that read a silver model**, so the selector includes them: 14
-  from the marts file, 2 on the snapshots and 2 singular tests. They need gold and the
+- **178 on the 20 silver models** (105 on staging, 73 on intermediate);
+- **19 defined elsewhere that read a silver model**, so the selector includes them: 14
+  from the marts file, 2 on the snapshots and 3 singular tests. They need gold and the
   snapshots to exist;
 - **68 on the bronze sources**. They are selected too because the sources file lives in
   `models/staging/`, and a path selector picks up everything defined under that path.

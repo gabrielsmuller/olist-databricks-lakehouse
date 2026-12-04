@@ -38,9 +38,25 @@
 -- time zone. A date's does not.
 --
 -- The left join to the seed cannot multiply rows (batch_number is unique
--- there) and cannot drop a version. A batch in bronze with no row in the
--- seed would leave valid_from null; the not_null test on valid_from and the
--- relationships test on stg_olist__seller_versions both catch it.
+-- there) and cannot drop a version. But a batch in bronze with NO row in the
+-- seed does damage twice: its own versions get a null valid_from, and the
+-- version before each of them is not closed, because lead() finds a null
+-- where the next start date should be and the coalesce turns that into
+-- "open-ended". A seller with three versions would then have two that both
+-- cover today. tests/change_batches__match_bronze_batches.sql fails on it
+-- and names the missing batch; the not_null test on valid_from and the
+-- range tests would fail as well.
+--
+-- TWO DEFINITIONS OF "CURRENT". Here the current version is the one with the
+-- highest batch number. stg_olist__sellers and the snapshot pick the row
+-- with the latest _ingested_at instead. They agree as long as batches are
+-- loaded in order, which the change script enforces. If a batch file were
+-- ever loaded after a higher-numbered one, they would name different rows.
+-- Both are kept on purpose: the batch number is the business order of the
+-- changes and is what the effective dates hang on, while a snapshot can only
+-- work from an "updated at" column. A test on this model
+-- (is_latest_version_of, restricted to is_current) fails if they disagree
+-- for any seller.
 
 with versions as (
 

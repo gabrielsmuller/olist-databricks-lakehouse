@@ -169,7 +169,14 @@ Why have them:
   one per version, so a fact row can point at one precise version. This is what the
   surrogate key was introduced for in Phase 4, when the natural ids were still unique:
   the dimensions became type 2 in Phase 5a and the fact's `seller_key` and `product_key`
-  kept their names, types and meaning. Queries that join on them did not change.
+  kept their names and types. Queries that join on them did not change.
+- **What the key means did change.** `seller_key` used to identify a seller; it now
+  identifies one *version* of a seller. A seller with sales on two versions appears
+  under two keys, so `count(distinct seller_key)` counts versions that sold, not
+  sellers, and will over-count once sales land on both sides of a change (it does not
+  yet: no landed sale is on a second version). To count sellers or products, count the
+  natural id, which is on the fact: `count(distinct seller_id)`,
+  `count(distinct product_id)`.
 - **A hash is deterministic.** It is computed from the row, so it is the same on every
   run and in dev, CI and prod, and tables can be rebuilt in any order. A counter
   (1, 2, 3...) depends on insertion order and differs between environments.
@@ -424,8 +431,12 @@ fact is incremental (Phase 5b) it does not: old fact rows are not reprocessed, t
 the key of the version that used to be valid, and nothing fails. After a back-dated
 batch, run `dbt build --full-refresh --select fct_order_items+`.
 
-Guards: a batch file in bronze with no row in the seed fails a `relationships` test on
-the staging version models; effective dates must increase with the batch number
+Guards: the batch numbers in bronze and in the seed must be the same set
+([tests/change_batches__match_bronze_batches.sql](../tests/change_batches__match_bronze_batches.sql);
+a `relationships` test on each staging version model checks the bronze-to-seed direction
+as well). Without a seed row a batch's versions would have no `valid_from`, and the
+version before each would stay open-ended and overlap the next. Effective dates must
+increase with the batch number
 ([tests/change_batches__effective_dates_increase.sql](../tests/change_batches__effective_dates_increase.sql)).
 
 ### The point-in-time join
@@ -655,6 +666,8 @@ Two limits of a contract, both met in this phase:
 | `dbt_utils.mutually_exclusive_ranges` (`gaps: not_allowed`, per id) on both type 2 dimensions | The versions of a seller or product do not overlap and leave no gap |
 | `validity_covers_all_time` ([tests/generic/validity_covers_all_time.sql](../tests/generic/validity_covers_all_time.sql)) | Per id: the first version starts at 1900-01-01, the last ends at 9999-12-31, and exactly one row is current |
 | `unique` on `seller_id` and `product_id` with `where: is_current` | One current row per id |
+| `is_latest_version_of` on the `int_*__versioned` models with `where: is_current` | The two definitions of "current" agree: the row with the highest batch number (`is_current`) is the row that arrived last (what `stg_olist__sellers` and the snapshots use) |
+| [tests/change_batches__match_bronze_batches.sql](../tests/change_batches__match_bronze_batches.sql) | Every change batch in bronze has an effective date in the seed, and the reverse |
 | [tests/order_items__match_exactly_one_dimension_version.sql](../tests/order_items__match_exactly_one_dimension_version.sql) | Every sold item finds exactly one seller version and one product version on its purchase date |
 | [tests/fct_order_items__keys_are_valid_on_purchase_date.sql](../tests/fct_order_items__keys_are_valid_on_purchase_date.sql) | The fact's keys point at the right id's version, valid on the purchase date. The one test that fails if the range join is replaced by `is_current` |
 | `sum_matches` on price, freight, payments, and item, payment and review counts | The totals survived, to the cent |
@@ -910,8 +923,16 @@ batch 2, and adds unit tests, source freshness and the docs site.
    `product_key` values already changed in 5a (hash of id and `valid_from`).
 8. **Dimensions stay full rebuilds.** They are small, and their keys are hashes of
    (id, `valid_from`), so a rebuild gives every existing version the same key again as
-   long as its `valid_from` does not change. Changing a date in the seed changes keys:
-   that is a back-dated change (item 6).
+   long as its `valid_from` does not change. **Changing a date in the seed, earlier or
+   later, gives that batch's versions new keys.** With a full-rebuild fact that is
+   harmless. With an incremental fact, rows loaded earlier keep the old key, which no
+   longer exists in the dimension: they are orphans. The key-validity test of item 6
+   cannot see them, because it inner-joins the fact to the dimension and an orphan
+   drops out of the join; the `relationships` tests on `seller_key` and `product_key`
+   are what fails. The fix is the same full refresh of the fact. So the two cases have
+   different guards: a new version dated in the past (item 6: the key exists, the date
+   is wrong) is caught by the key-validity test; a moved seed date (the key is gone) by
+   `relationships`.
 9. **`dim_customer` changes with every load**: `order_count`, the purchase dates and
    the address are recomputed from all landed orders. It stays a full rebuild, type 1.
 10. **`obt_orders` carries four watermarks** (orders, items, payments, reviews) for the
@@ -932,6 +953,11 @@ batch 2, and adds unit tests, source freshness and the docs site.
     day after the change. The boundary was checked by hand on the warehouse in 5a
     (2018-05-31 gives the old version, 2018-06-01 the new one, an unknown id and a null
     date give `'-1'`); a unit test would make that permanent.
+    **Carried over from the 5a review:** commit a test that protects the range-join
+    boundary on both the seller and the product side (the day before an effective date
+    gets the old version, the day itself the new one). No landed sale falls on an
+    effective date today, so swapping `>=`/`<` for `>`/`<=` in the fact's join would
+    pass every existing test.
 14. **ISO weeks.** `dim_date.iso_week_number` must be grouped with `iso_year_number`,
     not `year_number`; `week_start_date` is the simpler choice.
 15. **`dim_date` ends on 2020-12-31.** The held-back months fit: in the full CSVs the
