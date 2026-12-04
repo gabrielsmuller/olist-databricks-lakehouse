@@ -53,6 +53,13 @@ row per zip prefix, one row per person, delivery measures. Every model states it
 and has tests that prove it. The model list, the rules and the reasons are in
 [docs/SILVER.md](docs/SILVER.md).
 
+The gold layer ([models/marts/](models/marts/)) is what gets queried: a star schema with
+`fct_order_items` (one row per item sold) and the dimensions `dim_customer`,
+`dim_product`, `dim_seller` and `dim_date`, plus `obt_orders`, one wide row per order
+for dashboards. Tests reconcile it with silver to the cent, and contracts fix the
+column types. The diagram, the key design, the payment allocation rule and example
+queries are in [docs/GOLD.md](docs/GOLD.md).
+
 ## Where things get built
 
 Every target reads the same raw tables in the `bronze` schema. What differs is where
