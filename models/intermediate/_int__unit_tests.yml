@@ -1,0 +1,106 @@
+version: 2
+
+# Unit tests for the silver business rules. What a unit test is, and how to
+# read one, is explained at the top of models/marts/_marts__unit_tests.yml.
+
+unit_tests:
+
+  - name: delivery_measures_follow_the_rules
+    description: >
+      The delivery rules of int_orders__delivery_metrics, one made-up order
+      per rule:
+
+        early       delivered two days before the promised date: delay -2,
+                    not late.
+        on_the_day  delivered at 23:59 on the promised date: delay 0 and NOT
+                    late. Dates are compared, not timestamps, so the time of
+                    day cannot make an order late.
+        late        delivered the day after: delay 1, late.
+        canceled    canceled, yet carries a delivery date (it happens in the
+                    data): not delivered, so no measures. Null, not false.
+        no_date     status delivered but no delivery date: counted as
+                    delivered, but there is nothing to measure.
+        shipped     still on its way: no measures; the promised number of
+                    days is filled for every order.
+
+      The data contains every one of these cases today, so data tests cover
+      them indirectly. The unit test states the rules outright, and keeps
+      them if a later load happens not to contain one.
+    model: int_orders__delivery_metrics
+    given:
+      - input: ref('stg_olist__orders')
+        rows:
+          - order_id: early
+            order_status: delivered
+            purchased_at: "2018-05-01 10:00:00"
+            delivered_to_customer_at: "2018-05-08 15:00:00"
+            estimated_delivery_date: "2018-05-10"
+          - order_id: on_the_day
+            order_status: delivered
+            purchased_at: "2018-05-01 10:00:00"
+            delivered_to_customer_at: "2018-05-10 23:59:00"
+            estimated_delivery_date: "2018-05-10"
+          - order_id: late
+            order_status: delivered
+            purchased_at: "2018-05-01 10:00:00"
+            delivered_to_customer_at: "2018-05-11 00:01:00"
+            estimated_delivery_date: "2018-05-10"
+          - order_id: canceled
+            order_status: canceled
+            purchased_at: "2018-05-01 10:00:00"
+            delivered_to_customer_at: "2018-05-20 09:00:00"
+            estimated_delivery_date: "2018-05-10"
+          - order_id: no_date
+            order_status: delivered
+            purchased_at: "2018-05-01 10:00:00"
+            delivered_to_customer_at: null
+            estimated_delivery_date: "2018-05-10"
+          - order_id: shipped
+            order_status: shipped
+            purchased_at: "2018-05-01 10:00:00"
+            delivered_to_customer_at: null
+            estimated_delivery_date: "2018-05-10"
+    expect:
+      rows:
+        - order_id: early
+          is_delivered: true
+          has_delivery_measures: true
+          days_to_deliver: 7
+          estimated_days_to_deliver: 9
+          delivery_delay_days: -2
+          is_late: false
+        - order_id: on_the_day
+          is_delivered: true
+          has_delivery_measures: true
+          days_to_deliver: 9
+          estimated_days_to_deliver: 9
+          delivery_delay_days: 0
+          is_late: false
+        - order_id: late
+          is_delivered: true
+          has_delivery_measures: true
+          days_to_deliver: 10
+          estimated_days_to_deliver: 9
+          delivery_delay_days: 1
+          is_late: true
+        - order_id: canceled
+          is_delivered: false
+          has_delivery_measures: false
+          days_to_deliver: null
+          estimated_days_to_deliver: 9
+          delivery_delay_days: null
+          is_late: null
+        - order_id: no_date
+          is_delivered: true
+          has_delivery_measures: false
+          days_to_deliver: null
+          estimated_days_to_deliver: 9
+          delivery_delay_days: null
+          is_late: null
+        - order_id: shipped
+          is_delivered: false
+          has_delivery_measures: false
+          days_to_deliver: null
+          estimated_days_to_deliver: 9
+          delivery_delay_days: null
+          is_late: null
