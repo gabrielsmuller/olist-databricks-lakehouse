@@ -38,8 +38,10 @@ the whole layer takes about 90 seconds.
 | `stg_olist__order_payments` | (order, payment sequence) | Money as `decimal(10, 2)` |
 | `stg_olist__order_reviews` | (review, order) | Comments trimmed, empty to null |
 | `stg_olist__customers` | `customer_id` (one per order, not per person) | City and state normalised |
-| `stg_olist__sellers` | seller, **current version** | Keeps the latest row per seller |
-| `stg_olist__products` | product, **current version** | Keeps the latest row per product; fixes the `lenght` typo |
+| `stg_olist__seller_versions` | (seller, change batch): **every version** | City and state normalised; reads the batch number from the landing file's name |
+| `stg_olist__sellers` | seller, **current version** | Keeps the latest row per seller from `stg_olist__seller_versions` |
+| `stg_olist__product_versions` | (product, change batch): **every version** | Fixes the `lenght` typo; reads the batch number |
+| `stg_olist__products` | product, **current version** | Keeps the latest row per product from `stg_olist__product_versions` |
 | `stg_olist__geolocation` | raw point (no key) | City and state normalised; nothing removed |
 | `stg_olist__product_category_name_translation` | Portuguese category name | Nothing |
 
@@ -51,7 +53,9 @@ the whole layer takes about 90 seconds.
 | `int_order_items__aggregated_to_orders` | order with an item | 775 orders have no items |
 | `int_order_reviews__latest_per_order` | order with a review | 768 orders have no review |
 | `int_orders__delivery_metrics` | order | None: same rows as `stg_olist__orders` |
-| `int_products__with_category` | product | None: same rows as `stg_olist__products` |
+| `int_sellers__versioned` | version of a seller (`seller_id`, `valid_from`) | None: same rows as `stg_olist__seller_versions` |
+| `int_products__versioned` | version of a product (`product_id`, `valid_from`) | None: same rows as `stg_olist__product_versions` |
+| `int_products__with_category` | product, current version | None: same rows as `stg_olist__products` |
 | `int_customers__unique_customers` | person (`customer_unique_id`) with a landed order | People whose orders have not landed |
 | `int_geolocation__collapsed_to_zip_prefix` | zip code prefix | 157 customer prefixes and 7 sellers' prefixes are not in the source |
 
@@ -248,9 +252,12 @@ out.
 
 ## Tests
 
-`dbt build --select staging intermediate` runs 210 tests:
+`dbt build --select staging intermediate` runs 262 tests (210 before Phase 5a; the 52
+new ones are on the four version models added then, described in
+[GOLD.md](GOLD.md#history-type-2-dimensions), which also covers the seed
+`change_batches` that dates the versions):
 
-- **142 on the 16 silver models** (91 on staging, 51 on intermediate);
+- **194 on the 20 silver models**;
 - **68 on the bronze sources**. They are selected too because the sources file lives in
   `models/staging/`, and a path selector picks up everything defined under that path.
   65 date from Phase 2; 3 were added here (amounts have exactly two decimals).
