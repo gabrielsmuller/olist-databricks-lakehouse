@@ -18,8 +18,22 @@ version: 2
 #    because its models are views that only other models read.
 #
 # 2. CONSTRAINTS, which a contract makes possible. Two kinds are used:
-#      not_null      ENFORCED by Delta: a build that would write a null into
-#                    the column fails, and nothing is written.
+#      not_null      ENFORCED by Delta, but AFTER the table is rebuilt.
+#                    dbt-databricks first runs "create or replace table ...
+#                    as select" and only then "alter table ... set not null".
+#                    If the new data holds a null in such a column, the
+#                    ALTER fails and dbt reports an error, but the table has
+#                    ALREADY been replaced: it now holds the new rows, nulls
+#                    included, and has lost its not_null and key constraints.
+#                    (Tried on a throwaway model with dbt-databricks 1.13.1.)
+#                    In a `dbt build` the model's tests and everything
+#                    downstream are skipped, so the damage does not spread.
+#                    Recovery: fix the cause and build again, or put the old
+#                    data back with Delta time travel:
+#                      restore table <name> to version as of <n>
+#                    (describe history <name> lists the versions).
+#                    So a type or column mismatch is stopped BEFORE anything
+#                    is written; a null in a not_null column is not.
 #      primary_key,  INFORMATIONAL on Databricks: recorded in Unity Catalog,
 #      foreign_key   shown in Catalog Explorer's diagram and used by BI tools
 #                    to suggest joins, but NOT checked. Databricks would
@@ -47,6 +61,13 @@ models:
     config:
       contract:
         enforced: true
+    # Every attribute below has a not_null test. They look redundant on a
+    # generated table, and they are not: Spark's date functions return NULL
+    # for an argument they do not understand instead of failing, and the
+    # contract only checks types. A whole column of nulls passed the
+    # contract once (see the note on quarter_start_date in dim_date.sql).
+    # tests/dim_date__known_dates.sql goes one step further and compares a
+    # few days with values worked out by hand.
     columns:
       - name: date_day
         data_type: date
@@ -68,51 +89,98 @@ models:
       - name: year_number
         data_type: int
         description: Calendar year, such as 2018.
+        data_tests:
+          - not_null
       - name: quarter_number
         data_type: int
         description: Quarter of the year, 1 to 4.
+        data_tests:
+          - not_null
       - name: month_number
         data_type: int
         description: Month of the year, 1 to 12.
+        data_tests:
+          - not_null
       - name: month_name
         data_type: string
         description: Month name in English (January). Sort by month_number, not by this.
+        data_tests:
+          - not_null
       - name: month_label
         data_type: string
-        description: Year and month as text, '2018-05'. Sorts correctly; good as a chart label.
+        description: "Year and month as text, '2018-05'. Sorts correctly; good as a chart label."
+        data_tests:
+          - not_null
       - name: quarter_label
         data_type: string
-        description: Year and quarter as text, '2018-Q2'.
+        description: "Year and quarter as text, '2018-Q2'."
+        data_tests:
+          - not_null
       - name: month_start_date
         data_type: date
         description: First day of the month. A real date, so a chart axis treats it as time.
+        data_tests:
+          - not_null
       - name: quarter_start_date
         data_type: date
         description: First day of the quarter.
+        data_tests:
+          - not_null
       - name: year_start_date
         data_type: date
         description: First day of the year.
+        data_tests:
+          - not_null
+      - name: iso_year_number
+        data_type: int
+        description: >
+          The year the day's ISO week belongs to. Differs from year_number
+          for a few days around 1 January: 2017-01-01 is in ISO year 2016.
+          Group iso_week_number together with THIS column, never with
+          year_number.
+        data_tests:
+          - not_null
       - name: iso_week_number
         data_type: int
         description: >
           ISO week of the year, 1 to 53. Weeks start on Monday; week 1 holds
           the year's first Thursday, so the first days of January can belong
-          to week 52 or 53 of the previous year.
+          to week 52 or 53 of the previous ISO year. Only meaningful together
+          with iso_year_number.
+        data_tests:
+          - not_null
+      - name: week_start_date
+        data_type: date
+        description: >
+          Monday of the day's ISO week. The simplest way to group by week:
+          one value per week, unambiguous across year ends, and a real date.
+        data_tests:
+          - not_null
       - name: day_of_month
         data_type: int
         description: Day of the month, 1 to 31.
+        data_tests:
+          - not_null
       - name: day_of_year
         data_type: int
         description: Day of the year, 1 to 366.
+        data_tests:
+          - not_null
       - name: day_of_week_number
         data_type: int
         description: ISO day of the week, 1 = Monday to 7 = Sunday.
+        data_tests:
+          - not_null
       - name: day_name
         data_type: string
         description: Day name in English (Monday). Sort by day_of_week_number.
+        data_tests:
+          - not_null
       - name: is_weekend
         data_type: boolean
         description: True on Saturday and Sunday.
+        data_tests:
+          - not_null
 
   - name: dim_customer
     description: >
@@ -451,6 +519,11 @@ models:
       # or is the unknown member's; they start to matter in Phase 5, when
       # the fact keeps rows from earlier runs.
       #
+      # It can only fire when the marts are built without the bronze tests
+      # (`dbt build --select marts`, `dbt run`). In a plain `dbt build` the
+      # bronze relationships tests fail first on the same problem and the
+      # marts are skipped. See macros/unknown_key.sql.
+      #
       # '-1' is the value of macros/unknown_key.sql, repeated here because
       # this expression is plain text. Change both together.
       - dbt_utils.expression_is_true:
@@ -681,6 +754,18 @@ models:
         to: ref('dim_date')
         to_columns: [date_day]
         warn_unenforced: false
+      - type: foreign_key
+        name: obt_orders_delivered_date_fk
+        columns: [delivered_date]
+        to: ref('dim_date')
+        to_columns: [date_day]
+        warn_unenforced: false
+      - type: foreign_key
+        name: obt_orders_estimated_delivery_date_fk
+        columns: [estimated_delivery_date]
+        to: ref('dim_date')
+        to_columns: [date_day]
+        warn_unenforced: false
     data_tests:
       # every order, once: no left join multiplied or dropped a row
       - dbt_utils.equal_rowcount:
@@ -750,10 +835,23 @@ models:
         data_type: date
         description: >
           Day of delivery, filled only when has_delivery_measures. Null
-          otherwise.
+          otherwise. Joins to dim_date.date_day.
+        data_tests:
+          # The fact has the same test, but only for orders WITH items. This
+          # one also covers the orders that have none.
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
       - name: estimated_delivery_date
         data_type: date
-        description: Delivery day promised at purchase.
+        description: Delivery day promised at purchase. Joins to dim_date.date_day.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
       - name: is_delivered
         data_type: boolean
         description: True when order_status is delivered. Use it to count delivered orders.
