@@ -20,7 +20,7 @@ tests in [models/marts/_marts__models.yml](../models/marts/_marts__models.yml).
 dbt build --select marts
 ```
 
-That builds the six tables and runs their 71 tests, in about a minute on the 2X-Small
+That builds the six tables and runs their 92 tests, in about a minute on the 2X-Small
 warehouse. It reads the silver views, so silver must exist (`dbt build` with no selector
 builds everything in order).
 
@@ -59,6 +59,8 @@ erDiagram
     obt_orders   ||--o{ fct_order_items : "order_id"
     dim_customer ||--o{ obt_orders : "customer_key"
     dim_date     ||--o{ obt_orders : "purchase_date"
+    dim_date     ||--o{ obt_orders : "delivered_date"
+    dim_date     ||--o{ obt_orders : "estimated_delivery_date"
 
     fct_order_items {
         string order_item_key PK
@@ -101,6 +103,7 @@ erDiagram
         int year_number
         string month_label
         date month_start_date
+        date week_start_date
         string day_name
         boolean is_weekend
     }
@@ -180,7 +183,8 @@ query joins it once per role under different aliases (see the last example query
 **Constraints.** The primary and foreign keys are declared in the YAML and recorded in
 Unity Catalog, where Catalog Explorer draws them. On Databricks they are
 *informational*: nothing stops a duplicate or an orphan. The `unique`, `not_null` and
-`relationships` tests are what checks them. `not_null` constraints are enforced.
+`relationships` tests are what checks them. `not_null` constraints are enforced, with a
+catch described under [Materialization and contracts](#materialization-and-contracts).
 
 ## Rules and why
 
@@ -267,10 +271,17 @@ extra row with key `'-1'` and `'unknown'` attributes
 ([macros/unknown_key.sql](../macros/unknown_key.sql)). A fact row whose natural id has
 no match points there instead of holding a null key or being dropped by an inner join,
 so the sale stays in every total and appears under "unknown", where it gets noticed.
-No fact row uses it today (bronze tests guarantee every item's product and seller
-exist); a test warns if one ever does. It is a different thing from
+No fact row uses it today; a test warns if one ever does. It is a different thing from
 `product_category = 'unknown'`, which is a real product (610 of them) whose category is
 missing in the source.
+
+When it can fire at all: bronze and staging have `relationships` tests saying every
+item's product and seller and every order's customer record exist. A plain `dbt build`
+runs those first and skips everything downstream of a failed test, so the marts are
+not rebuilt on broken data and the unknown member is never reached. It comes into play
+only when the marts are built without those tests (`dbt build --select marts`,
+`dbt run`), and in Phase 5, when an incremental run can meet a fact row before its
+dimension row. It is a safety net for those runs.
 
 **`delivered_date` is a nullable key**, not an unknown member. "Not delivered yet" is
 not a day on the calendar, and a null lets `count(delivered_date)` and
@@ -321,19 +332,42 @@ depend on: a `timestamp_ntz` quietly turned into a zone-dependent `timestamp`, a
 decimal widened by a sum, a renamed column. Tests cannot do this, because they run
 after the table has been replaced.
 
+Two limits of a contract, both met in this phase:
+
+- **It checks types, not values.** `dim_date.quarter_start_date` was first written with
+  `trunc(date_day, 'Q')`. `'Q'` is not a unit Databricks knows, and `trunc` answers an
+  unknown unit with null instead of an error: the column was a `date`, as promised, and
+  null on every row. The contract passed. The fix is `'QUARTER'`; the guard is a
+  `not_null` test on every calendar attribute and
+  [tests/dim_date__known_dates.sql](../tests/dim_date__known_dates.sql), which compares
+  four days with values worked out by hand.
+- **`not_null` is enforced after the table is replaced, not before.** dbt-databricks
+  (1.13.1) runs `create or replace table ... as select` first and
+  `alter table ... set not null` afterwards. Tried on a throwaway model: when the new
+  data had a null in a `not_null` column, the ALTER failed and dbt reported an error,
+  but the table already held the new rows, null included, and had lost its `not_null`
+  and primary key constraints. So a wrong type stops the build before anything is
+  written, and a null does not. What limits the damage: in a `dbt build` the failed
+  model's tests and everything downstream are skipped. To recover, fix the cause and
+  build again, or put the previous data back with Delta time travel
+  (`describe history <table>` lists the versions, `restore table <table> to version as
+  of <n>` restores one). The restore was not tried here; whether it also brings the
+  constraints back is unverified, and the next successful build re-creates them anyway.
+
 ## Tests
 
-`dbt build --select marts` runs 71 tests on the six models:
+`dbt build --select marts` runs 92 tests on the six models:
 
 | Kind | What it proves |
 |------|----------------|
 | `unique` + `not_null` on every key; `unique_combination_of_columns` on the fact | Each model has the grain it claims |
-| `relationships`, from every fact key to its dimension (and the fact's `order_id` to `obt_orders`) | No orphan keys |
+| `relationships`, from every fact key to its dimension, the fact's `order_id` to `obt_orders`, and the three date columns of `obt_orders` to `dim_date` | No orphan keys. The dates are tested at order grain too, because the fact has no rows for the 670 orders without items |
 | `equal_rowcount`: fact = staging items; `obt_orders` = staging orders | No join multiplied or dropped a row |
 | `row_count_matches`: each dimension = its parent + 1 | Same, allowing for the unknown member ([tests/generic/row_count_matches.sql](../tests/generic/row_count_matches.sql)) |
 | `sum_matches` on price, freight, payments, and item, payment and review counts | The totals survived, to the cent |
 | The singular allocation test | Allocated payments add up per order |
 | `sequential_values` on `dim_date` | The calendar has no gap |
+| `not_null` on every `dim_date` attribute, and the known-dates singular test | The calendar's values are filled and right, which the contract cannot check |
 | A warning-level check for unknown members in the fact | A missing dimension row gets noticed without failing the build |
 
 ## Reconciliation with silver
@@ -394,7 +428,8 @@ select
     purchase_month,
     count_if(has_delivery_measures) as measured_orders,
     round(avg(days_to_deliver), 1) as avg_days_to_deliver,
-    round(avg(estimated_days_to_deliver), 1) as avg_days_promised,
+    round(avg(case when has_delivery_measures then estimated_days_to_deliver end), 1)
+        as avg_days_promised,
     count_if(is_late) as late_orders,
     round(100 * count_if(is_late) / count_if(has_delivery_measures), 1) as late_pct
 from gold.obt_orders
@@ -407,14 +442,17 @@ order by purchase_month
 |----------------|----------------:|--------------------:|------------------:|------------:|---------:|
 | 2017-08-01 | 4,193 | 11.0 | 24.1 | 122 | 2.9 |
 | 2017-11-01 | 7,288 | 15.1 | 23.2 | 904 | 12.4 |
-| 2018-02-01 | 6,555 | 16.9 | 25.1 | 926 | 14.1 |
+| 2018-02-01 | 6,555 | 16.9 | 25.2 | 926 | 14.1 |
 | 2018-03-01 | 7,003 | 16.2 | 22.7 | 1,328 | 19.0 |
 | 2018-04-01 | 6,798 | 11.4 | 24.3 | 306 | 4.5 |
 | 2018-05-01 | 6,749 | 11.3 | 23.5 | 443 | 6.6 |
 
 The late rate divides by `has_delivery_measures`, not by all orders: only those orders
-can be late or on time. No filter is needed for the averages, because `avg()` skips the
-nulls of unmeasured orders. Over all landed months: 5,862 late of 77,867 measured, 7.5%.
+can be late or on time. `avg(days_to_deliver)` needs no filter, because the column is
+null for unmeasured orders and `avg()` skips nulls. `estimated_days_to_deliver` is
+filled for EVERY order, so it is averaged inside a `case`: otherwise the days promised
+would include orders that were never delivered, and the two averages would describe
+different sets of orders. Over all landed months: 5,862 late of 77,867 measured, 7.5%.
 
 By destination state (`group by customer_state`): SP 9.3 days and 4.4% late, RJ 16.5
 days and 14.0%, BA 20.4 days and 13.9%.
@@ -440,7 +478,7 @@ order by review_score
 | 4 | 15,542 | 19.5 |
 | 5 | 45,000 | 56.4 |
 
-Average score 4.05 over 79,781 reviewed orders. Reviews and delays in one query, which
+Average score 4.04 over 79,781 reviewed orders. Reviews and delays in one query, which
 is what the wide table is for:
 
 ```sql
@@ -540,11 +578,26 @@ join would keep them with a null delivery month.
    the address are recomputed from all landed orders. It stays a full rebuild.
 7. **`obt_orders` carries four watermarks** (orders, items, payments, reviews) for the
    same reason, if it is ever made incremental. At 100k rows a full rebuild is simpler.
-8. **`dim_date` ends on 2020-12-31.** The held-back months fit: in the full CSVs the
-   last purchase is 2018-10-17, the last delivery 2018-10-17 and the last promised date
-   2018-11-12 (checked locally, not on the warehouse). The `relationships` tests fail
-   if a date ever falls outside the calendar.
-9. **Linting models that use package macros** relies on
-   [sqlfluff_libs/dbt_utils.py](../sqlfluff_libs/dbt_utils.py), a stand-in for
-   `generate_surrogate_key`. A model that calls another `dbt_utils` macro in its SQL
-   needs a stand-in added there (macros used only in YAML tests do not).
+8. **A late-arriving dimension version is not picked up by any watermark.** Once the
+   fact is incremental, it only reprocesses orders with new item, order or payment
+   rows. If a seller version arrives later with an effective date in the past, the fact
+   rows sold under it are old rows: they keep pointing at the previous version's key,
+   and nothing flags them. The incremental logic needs a second trigger (orders whose
+   seller or product gained a version since the last run) or a periodic full refresh.
+9. **Changing the key definition changes every key.** When `seller_key` and
+   `product_key` become a hash of the natural id and `valid_from`, every existing value
+   changes, including for sellers that never changed. The incremental fact needs one
+   full refresh at that cut-over, or its old rows point at keys that no longer exist.
+   Make `valid_from` a `date` or `timestamp_ntz`: the hash is taken over the value cast
+   to text, and a plain `timestamp` cast to text depends on the session's time zone, so
+   the same version would hash differently in two sessions.
+10. **ISO weeks.** `dim_date.iso_week_number` must be grouped with `iso_year_number`,
+    not `year_number`; `week_start_date` is the simpler choice.
+11. **`dim_date` ends on 2020-12-31.** The held-back months fit: in the full CSVs the
+    last purchase is 2018-10-17, the last delivery 2018-10-17 and the last promised date
+    2018-11-12 (checked locally, not on the warehouse). The `relationships` tests fail
+    if a date ever falls outside the calendar.
+12. **Linting models that use package macros** relies on
+    [sqlfluff_libs/dbt_utils.py](../sqlfluff_libs/dbt_utils.py), a stand-in for
+    `generate_surrogate_key`. A model that calls another `dbt_utils` macro in its SQL
+    needs a stand-in added there (macros used only in YAML tests do not).
