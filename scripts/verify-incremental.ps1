@@ -9,8 +9,8 @@
 #
 #   1. Builds everything the fact reads, and the fact itself, from scratch
 #      into a throwaway set of schemas (verify_silver, verify_gold) using the
-#      `ci` target. Those schemas start empty, so the fact there is by
-#      definition a full build. Bronze is shared by every target, so both
+#      `ci` target, with --full-refresh, so the fact there is by definition a
+#      full build. Bronze is shared by every target, so both
 #      builds read the same raw rows.
 #   2. Compares dev_gold.fct_order_items (built incrementally, run after run)
 #      with verify_gold.fct_order_items: row counts, and a checksum of every
@@ -51,12 +51,19 @@ function Invoke-Dbt {
 }
 
 try {
+    # --full-refresh on both commands is what makes this a rebuild from
+    # scratch for certain. The throwaway schemas are normally empty, and then
+    # the flag changes nothing. But if an earlier run left them behind (-Keep,
+    # or a cleanup that failed), the fact there would exist, this run would
+    # be INCREMENTAL too, and the script would compare one incremental table
+    # with another and could pass when it should not.
+
     # The seed first: the versioned dimensions read change_batches.
-    Invoke-Dbt seed --target ci
+    Invoke-Dbt seed --target ci --full-refresh
 
     # "+fct_order_items" = the fact and everything upstream of it. `run`, not
     # `build`: this is a copy to compare against, the tests run on dev.
-    Invoke-Dbt run --target ci --select '+fct_order_items'
+    Invoke-Dbt run --target ci --select '+fct_order_items' --full-refresh
 
     $compare = "{a: $IncrementalSchema.fct_order_items, b: ${Prefix}_gold.fct_order_items, key: order_item_key}"
     Invoke-Dbt run-operation assert_same_rows --target ci --args $compare

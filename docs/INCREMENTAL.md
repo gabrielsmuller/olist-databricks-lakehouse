@@ -285,8 +285,8 @@ after every step.
 
 [scripts/verify-incremental.ps1](../scripts/verify-incremental.ps1) builds the fact and
 everything upstream of it into throwaway schemas (`verify_silver`, `verify_gold`) with
-the `ci` target. Those schemas start empty, so the fact there is a full build by
-definition, and it reads the same bronze. Then
+the `ci` target and `--full-refresh`. The fact there is a full build by definition, and
+it reads the same bronze. Then
 [macros/assert_same_rows.sql](../macros/assert_same_rows.sql) compares it with
 `dev_gold.fct_order_items`:
 
@@ -314,7 +314,10 @@ arrives when it misbehaves, with a dbt run after each:
 | 3. `--only order_payments order_reviews` | + 6,419 payments, 6,147 reviews | **0 inserted, 7,078 updated**: the rows of step 2 received their allocation | 98,309 | Yes |
 | 4. Change batch 2, effective 2018-07-01 | + 20 seller and 30 product versions | 0 inserted, 0 updated | 98,309 | Yes |
 
-"Equal" is the script's output, the same at steps 2 to 4:
+"Equal to a rebuild" in this table means: equal to the fact built from scratch in the
+empty verify schemas. A literal `dbt run --full-refresh` of the dev table was done once,
+at step 0; after that the dev table was only ever merged into. The script's output was
+the same at steps 2 to 4, and again after the last build of the phase:
 
 ```text
 a = dev_gold.fct_order_items, b = verify_gold.fct_order_items, key = order_item_key, 23 columns
@@ -472,17 +475,29 @@ The thresholds were set in Phase 2 and reviewed now that data lands again:
 | `order_reviews` | 3 Dec | 4 Dec 15:16 |
 | Result | 4 of 4 PASS | 4 of 4 PASS |
 
-The output is the same four lines both times, differing only in the clock:
+Before:
 
 ```text
-1 of 4 PASS freshness of bronze.order_items .................................... [PASS in 1.66s]
-2 of 4 PASS freshness of bronze.order_payments ................................. [PASS in 1.65s]
-3 of 4 PASS freshness of bronze.order_reviews .................................. [PASS in 1.65s]
-4 of 4 PASS freshness of bronze.orders ......................................... [PASS in 1.65s]
+14:51:23  1 of 4 PASS freshness of bronze.order_items .................................... [PASS in 1.74s]
+14:51:23  2 of 4 PASS freshness of bronze.order_payments ................................. [PASS in 1.76s]
+14:51:23  3 of 4 PASS freshness of bronze.order_reviews .................................. [PASS in 1.77s]
+14:51:23  4 of 4 PASS freshness of bronze.orders ......................................... [PASS in 1.82s]
 ```
 
-(The ages are in `target/sources.json` after a run: `max_loaded_at` and
-`max_loaded_at_time_ago_in_s`.)
+After:
+
+```text
+15:32:01  1 of 4 PASS freshness of bronze.order_items .................................... [PASS in 1.66s]
+15:32:01  2 of 4 PASS freshness of bronze.order_payments ................................. [PASS in 1.65s]
+15:32:01  3 of 4 PASS freshness of bronze.order_reviews .................................. [PASS in 1.65s]
+15:32:01  4 of 4 PASS freshness of bronze.orders ......................................... [PASS in 1.65s]
+```
+
+The command prints only the verdict. The ages are in `target/sources.json` after a run
+(`max_loaded_at`, `max_loaded_at_time_ago_in_s`); after landing they were 1,467 seconds
+for orders, 1,259 for items, 931 for payments and 926 for reviews. The "before" load
+times in the table are the high-water marks read from the fact that morning; the exact
+time of the reviews load was not recorded.
 
 **Decision: unchanged.** Warn after 35 days, no error threshold, on the four order
 tables only.
@@ -492,10 +507,11 @@ tables only.
 - *Warn only* still holds, for the reason given in [BRONZE.md](BRONZE.md#source-freshness):
   the dataset is finite, and once 2018-10 has landed every table goes quiet for good. A
   scheduled job must not turn red because there is nothing left to load.
-- *What freshness cannot see* became clear during the staged landing: after step 1 the
-  orders table was 4 minutes old and the other three 19 hours old, and all four passed.
-  Freshness measures each table alone. A month that is half landed is caught by
-  `bronze__order_months_are_complete` instead.
+- *What freshness cannot see* became clear during the staged landing. After step 1 the
+  orders table had a load a few minutes old and the other three a load from the day
+  before. Freshness was not run at that moment, but its answer is not in doubt: every
+  table was far inside 35 days, so all four pass. Freshness measures each table alone.
+  A month that is half landed is caught by `bronze__order_months_are_complete` instead.
 
 ## The docs site
 
@@ -536,7 +552,7 @@ Checked on the files generated on 4 December, because Phase 6 may publish them:
 |------------|:---------------:|:--------------:|:------------:|
 | Workspace host name | No | No | No |
 | SQL warehouse HTTP path or id | No | No | No |
-| Workspace id | No | No | No |
+| Workspace id, or any run of 15 or more digits | No | No | Two, both numeric constants in the page's JavaScript |
 | Access token | No | No | No |
 | Any e-mail address | No | No | No |
 | Table owner | n/a | Field present, empty on all 38 tables | n/a |
@@ -605,9 +621,10 @@ dbt build
 
 **CI in a fresh schema.**
 
-- `dbt build --target ci` works from empty: it was run three times today as far as
-  the fact (`dbt seed`, then `dbt run --select +fct_order_items`, 19 models, about
-  one minute). The full build with tests and snapshots in a fresh schema is still
+- A build from empty works as far as the fact: the verify script did it eight times
+  on 4 December (`dbt seed`, then `dbt run --select +fct_order_items`, 19 models, about
+  one minute, on the `ci` target with the prefix `verify`). A full
+  `dbt build --target ci` with tests and snapshots in a fresh schema is still
   unverified.
 - In a fresh schema the fact is a full build, so CI exercises the full-refresh branch
   of the SQL only. The incremental branch is covered there by its unit test, which
