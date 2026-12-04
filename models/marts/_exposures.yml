@@ -1,0 +1,41 @@
+version: 2
+
+# An EXPOSURE declares something outside dbt that reads the models: a
+# dashboard, a notebook, an export. dbt builds nothing from it. Declaring it
+# buys three things:
+#
+#   1. The docs site and the lineage graph show where the data goes, not
+#      only where it comes from. The dashboard appears as the last node.
+#   2. Impact analysis: `dbt ls --select +exposure:olist_sales_dashboard`
+#      lists everything the dashboard depends on, and before changing a
+#      model, `dbt ls --select <model>+ --resource-type exposure` says
+#      whether a dashboard is downstream of it.
+#   3. Selective builds: `dbt build --select +exposure:olist_sales_dashboard`
+#      builds and tests exactly what the dashboard needs.
+#
+# The dashboard itself is Phase 7 and does not exist yet, hence
+# `maturity: low` and no url. The three pages below are the ones the plan
+# lists; when the dashboard is built, add its url and check depends_on
+# against the tables its queries really read.
+
+exposures:
+  - name: olist_sales_dashboard
+    label: Olist sales dashboard
+    type: dashboard
+    maturity: low
+    description: >
+      Planned Databricks AI/BI dashboard (Phase 7) with three pages: sales
+      by month (order value, orders, average order value), delivery
+      performance (days to deliver, late rate, delay by state) and review
+      scores (average score, score against delivery delay). The order-level
+      pages read obt_orders; breakdowns by product category and seller state
+      read fct_order_items with the dimensions.
+    depends_on:
+      - ref('obt_orders')
+      - ref('fct_order_items')
+      - ref('dim_product')
+      - ref('dim_seller')
+      - ref('dim_customer')
+      - ref('dim_date')
+    owner:
+      name: Project owner
