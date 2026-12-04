@@ -25,10 +25,14 @@ That is the load this project starts from. Other forms:
 | Command | What it does |
 |---------|--------------|
 | `python ingestion\load_bronze.py --through 2018-05 --dry-run` | Prints the files and row counts it would load. Connects to nothing. |
-| `python ingestion\load_bronze.py --from 2018-06 --through 2018-06 --skip-dimensions` | Lands one more month of orders, items, payments and reviews. |
-| `python ingestion\load_bronze.py --from 2018-06 --through 2018-08 --skip-dimensions` | Lands a range of months. |
+| `python ingestion\load_bronze.py --from 2018-07 --through 2018-07 --skip-dimensions` | Lands one more month of orders, items, payments and reviews. |
+| `python ingestion\load_bronze.py --from 2018-07 --through 2018-08 --skip-dimensions` | Lands a range of months. |
+| `python ingestion\load_bronze.py --from 2018-07 --through 2018-07 --skip-dimensions --only orders` | Lands one table of the month and leaves the rest for a later run. For testing how the models cope with a month that arrives in pieces; see below. |
 | `python ingestion\load_bronze.py --all-months` | Loads everything. Leaves nothing to land later. |
-| `python ingestion\simulate_changes.py --batch 2` | Appends the next batch of synthetic seller and product changes. |
+| `python ingestion\simulate_changes.py --batch 3` | Appends the next batch of synthetic seller and product changes. Add its row to `seeds/change_batches.csv`. |
+
+Landed so far: purchases through **2018-06**, and change batches 1 and 2 (see
+[What is in bronze](#what-is-in-bronze)).
 
 Either `--through` or `--all-months` is required, so that nobody loads the held-back
 months by accident. `--from` defaults to the earliest month in the data.
@@ -51,6 +55,13 @@ warehouse only works for a few seconds per table.
 are loaded one after another, so a failed run can leave a month's orders in bronze
 without their items, payments or reviews. Re-running completes it; what is already
 loaded is skipped.
+
+If dbt does run on a half-landed month, nothing breaks and nothing is lost: the test
+[bronze__order_months_are_complete](../tests/bronze__order_months_are_complete.sql)
+warns and names the missing files, the models are built from what has arrived, and the
+incremental fact picks the rest up on the run after the load is completed. This was
+done on purpose with `--only` when 2018-06 was landed
+([INCREMENTAL.md](INCREMENTAL.md#the-proof)).
 
 ## How it works
 
@@ -164,19 +175,20 @@ bronze holds customer records for orders that have not landed yet. Nothing break
 because every order's customer exists; a model that counts customers should start from
 orders, not from this table.
 
-**The cutoff.** The first load is `--through 2018-05`. Five months are held back:
+**The cutoff.** The first load is `--through 2018-05`. Five months were held back:
 
-| Month | Orders held back |
-|-------|------------------|
-| 2018-06 | 6,167 |
-| 2018-07 | 6,292 |
-| 2018-08 | 6,512 |
-| 2018-09 | 16 |
-| 2018-10 | 4 |
+| Month | Orders | Status |
+|-------|-------:|--------|
+| 2018-06 | 6,167 | Landed on 4 December 2026 (Phase 5b), in three steps |
+| 2018-07 | 6,292 | Held back |
+| 2018-08 | 6,512 | Held back |
+| 2018-09 | 16 | Held back |
+| 2018-10 | 4 | Held back |
 
-That is 18,991 orders (19%) that Phase 5 can land one month at a time to exercise the
-incremental model. The data runs from 2016-09 to 2018-10 and has no orders in 2016-11,
-so there are 25 monthly slices in all: 20 loaded and 5 held back.
+That was 18,991 orders (19%) to land one month at a time and exercise the incremental
+model; 12,824 remain for the scheduled job of Phase 6. The data runs from 2016-09 to
+2018-10 and has no orders in 2016-11, so there are 25 monthly slices in all: 21 loaded
+and 4 held back.
 
 ### Idempotency
 
@@ -231,7 +243,8 @@ snapshot runs*. Batch 1 landed before any snapshot exists, so the first snapshot
 simply see those sellers and products in their changed state. The order that produces
 history is: run the snapshot, apply `--batch 2`, run the snapshot again. Batch 1's
 purpose here was to prove the mechanism and to give staging a real duplicate to
-resolve.
+resolve. Batch 2 was applied in that order in Phase 5b, and the snapshots recorded it
+([GOLD.md](GOLD.md#dbt-snapshots-and-why-the-dimensions-are-not-built-on-them)).
 
 Since Phase 5a the snapshot is no longer the only reader of this history. Because
 bronze keeps both rows, the type 2 dimensions are derived from bronze directly, so
@@ -242,8 +255,9 @@ fails otherwise). See [GOLD.md](GOLD.md#history-type-2-dimensions).
 
 Batches are deterministic (batch 1 always changes the same 20 sellers and 30 products)
 and cumulative (batch 2 starts from the state batch 1 left), so they must be applied in
-order: the script refuses batch N if batch N-1 is not in bronze. Batch 1 has been
-applied.
+order: the script refuses batch N if batch N-1 is not in bronze. Batches 1 and 2 have
+been applied (effective 2018-06-01 and 2018-07-01). They share no seller or product, so
+no id has three versions yet.
 
 **These changes are synthetic.** They never happened at Olist; they exist so the
 history-tracking code has history to track. Any analysis of seller location or product
@@ -251,7 +265,23 @@ category on this copy should keep that in mind.
 
 ## What is in bronze
 
-State after the first load (`--through 2018-05`) and change batch 1. "Source rows" is
+**Now** (4 December 2026, after Phase 5b landed 2018-06 and change batch 2):
+
+| Bronze table | Rows | Files |
+|--------------|-----:|------:|
+| `orders` | 86,617 | 21 |
+| `order_items` | 98,309 | 21 |
+| `order_payments` | 90,661 | 21 |
+| `order_reviews` | 86,449 | 21 |
+| `sellers` | 3,135 (3,095 + 2 batches of 20) | 3 |
+| `products` | 33,011 (32,951 + 2 batches of 30) | 3 |
+
+The three tables loaded once are unchanged. Still held back: 12,824 orders, 14,341
+items, 13,225 payments, 12,775 reviews. The loader checked each June file against its
+local row count (6,167 orders, 7,078 items, 6,419 payments, 6,147 reviews).
+
+**After the first load** (`--through 2018-05`) and change batch 1, the state the rest of
+this page describes. "Source rows" is
 the number of data rows in the Kaggle CSV, counted with a CSV parser.
 
 | Bronze table | Kaggle file | Source rows | Rows in bronze | Files |
@@ -282,7 +312,7 @@ Orders per purchase month (the size of each slice):
 | 2016-09 | 4 | 2017-07 | 4,026 | 2018-03 | 7,211 |
 | 2016-10 | 324 | 2017-08 | 4,331 | 2018-04 | 6,939 |
 | 2016-12 | 1 | 2017-09 | 4,285 | 2018-05 | 6,873 |
-| 2017-01 | 800 | 2017-10 | 4,631 | 2018-06 | 6,167 (held back) |
+| 2017-01 | 800 | 2017-10 | 4,631 | 2018-06 | 6,167 (landed in Phase 5b) |
 | 2017-02 | 1,780 | 2017-11 | 7,544 | 2018-07 | 6,292 (held back) |
 | 2017-03 | 2,682 | 2017-12 | 5,673 | 2018-08 | 6,512 (held back) |
 | 2017-04 | 2,404 | 2018-01 | 7,269 | 2018-09 | 16 (held back) |
@@ -394,14 +424,20 @@ know is whether a batch has landed recently.
 broken. This dataset is a finite export that is landed by hand, so a warning means
 only "nobody has landed a month for 35 days". It will appear:
 
-- 35 days after any landing with no landing since. The first load was on 3 December
-  2026, so the four order tables start to warn on 7 January 2027 unless another month
-  lands before then.
+- 35 days after any landing with no landing since. The latest landing (2018-06) was on
+  4 December 2026, so the four order tables start to warn on 8 January 2027 unless
+  another month lands before then.
 - For good, 35 days after the last month (2018-10) has been landed, because nothing
   is left to land.
 
 That is why there is no error threshold: `dbt source freshness` exits successfully on
 a warning, so a scheduled job is never red purely because time has passed. The
 warning stays visible as a reminder that bronze is behind. To clear it, land the next
-month. Once everything has landed it is permanent and can be read as "this source is
+month.
+
+The thresholds were reviewed in Phase 5b, with data landing again, and kept; the
+before-and-after output and the reasoning are in
+[INCREMENTAL.md](INCREMENTAL.md#source-freshness). One thing freshness cannot see is a
+month that is half landed: each table is measured alone, so all four pass while one is
+a load behind. The test `bronze__order_months_are_complete` covers that. Once everything has landed it is permanent and can be read as "this source is
 complete"; turning the check off at that point is a reasonable choice for Phase 6.

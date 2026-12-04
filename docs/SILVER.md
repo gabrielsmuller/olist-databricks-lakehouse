@@ -367,6 +367,9 @@ Of the 80,450 orders, 77,869 are `delivered` (`is_delivered`), 77,867 have measu
 9. **For the incremental fact (Phase 5).** Every staging model carries `_ingested_at`,
    and the order-grain aggregates carry the latest `_ingested_at` of their rows. The
    four order tables are loaded by separate statements with different times, so the
-   "new since my last run" filter has to be applied per table.
+   "new since my last run" filter has to be applied per table. **Done in Phase 5b**:
+   see [INCREMENTAL.md](INCREMENTAL.md). The delivery rules of
+   `int_orders__delivery_metrics` also gained a unit test there
+   ([_int__unit_tests.yml](../models/intermediate/_int__unit_tests.yml)).
 10. **Payments are not item revenue.** `total_order_value` (items plus freight) differs
     from `total_payment_value` on 303 orders. Choose one as "revenue" and say which.
