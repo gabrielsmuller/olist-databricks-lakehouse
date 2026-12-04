@@ -270,7 +270,8 @@ unit_tests:
   - name: incremental_run_recomputes_every_order_with_a_new_row
     description: >
       The incremental query, with `this` (the table as it stands) mocked to
-      say: everything loaded up to 1 December is already here. Four orders:
+      say: everything loaded up to 1 December is already here. Five orders,
+      one for each way an order can be picked up, and one that must not be:
 
         settled       nothing new since then. Must NOT be returned.
         late_payment  order and both items are old, its payment arrived on
@@ -280,15 +281,25 @@ unit_tests:
                       Returned with a null allocation.
         order_only    the order row arrived on 5 December, its item is old.
                       Returned as well (a new order row counts).
+        late_item     order, item 1 and payment are old; item 2 arrived on
+                      5 December. BOTH items come back, and the payment is
+                      split again: item 1 no longer gets all of it.
+
+      Each of late_payment, order_only and late_item has exactly ONE new row,
+      in a different source, so each stands for one branch of the filter:
+      remove a branch from the model and exactly one order goes missing.
 
       Note what `expect` is for an incremental model: the rows the QUERY
       returns, which dbt then merges into the table. It is not the table
       after the merge, so `settled` is absent here and still in the table.
 
       The `this` fixture is written as SQL (`format: sql`) and holds only the
-      three columns the query reads from it. The usual dictionary format
-      would make dbt look up the real table's columns, and fail in a schema
-      where the table has not been built yet (a pull request's CI schema).
+      columns the query reads from it: the three load times, and the order id
+      and dimension keys (read by the branch that revisits rows on the
+      unknown member; the keys here are ordinary ones, so that branch selects
+      nothing in this test). The usual dictionary format would make dbt look
+      up the real table's columns, and fail in a schema where the table has
+      not been built yet (a pull request's CI schema).
     model: fct_order_items
     overrides:
       macros:
@@ -298,12 +309,18 @@ unit_tests:
         format: sql
         rows: |
           select
+              'settled' as order_id,
+              'a-customer' as customer_key,
+              'a-product' as product_key,
+              'a-seller' as seller_key,
               timestamp '2026-12-01 00:00:00' as _orders_ingested_at,
               timestamp '2026-12-01 00:00:00' as _items_ingested_at,
               timestamp '2026-12-01 00:00:00' as _payments_ingested_at
       - input: ref('stg_olist__order_items')
         rows:
           - {order_id: settled, order_item_number: 1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: late_item, order_item_number: 1, item_price: 30.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: late_item, order_item_number: 2, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-05 00:00:00"}
           - {order_id: late_payment, order_item_number: 1, item_price: 30.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
           - {order_id: late_payment, order_item_number: 2, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
           - {order_id: new_no_pay, order_item_number: 1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-05 00:00:00"}
@@ -314,9 +331,11 @@ unit_tests:
           - {order_id: late_payment, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
           - {order_id: new_no_pay, purchased_at: "2018-06-02 10:00:00", _ingested_at: "2026-12-05 00:00:00"}
           - {order_id: order_only, purchased_at: "2018-06-02 10:00:00", _ingested_at: "2026-12-05 00:00:00"}
+          - {order_id: late_item, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
       - input: ref('int_order_payments__aggregated_to_orders')
         rows:
           - {order_id: settled, total_payment_value: 10.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: late_item, total_payment_value: 20.00, _ingested_at: "2026-12-01 00:00:00"}
           - {order_id: late_payment, total_payment_value: 44.00, _ingested_at: "2026-12-05 00:00:00"}
           - {order_id: order_only, total_payment_value: 10.00, _ingested_at: "2026-12-01 00:00:00"}
       - input: ref('stg_olist__customers')
@@ -333,3 +352,124 @@ unit_tests:
         - {order_id: late_payment, order_item_number: 2, allocated_payment_value: 11.00}
         - {order_id: new_no_pay, order_item_number: 1, allocated_payment_value: null}
         - {order_id: order_only, order_item_number: 1, allocated_payment_value: 10.00}
+        - {order_id: late_item, order_item_number: 1, allocated_payment_value: 15.00}
+        - {order_id: late_item, order_item_number: 2, allocated_payment_value: 5.00}
+
+  - name: incremental_run_copes_with_a_source_that_never_reached_the_table
+    description: >
+      The high-water mark of a source is the newest load time of that source
+      stored in the table. If NO stored row has one, max() returns null. That
+      is a real state for payments: after "items landed, payments not yet"
+      every row of the table has a null _payments_ingested_at (step 2 of the
+      staged landing in docs/INCREMENTAL.md).
+
+      "loaded after null" is never true in SQL, so without the coalesce in
+      loaded_through the payments branch would select nothing, for ever, and
+      nothing would fail. Here the payment of `paid_later` is the only thing
+      that can select it (its order and item rows are at their marks, not
+      after them), and it must come back with its allocation. `unpaid` has
+      nothing new and must not.
+    model: fct_order_items
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select
+              'paid_later' as order_id,
+              'a-customer' as customer_key,
+              'a-product' as product_key,
+              'a-seller' as seller_key,
+              timestamp '2026-12-01 00:00:00' as _orders_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _items_ingested_at,
+              cast(null as timestamp) as _payments_ingested_at
+      - input: ref('stg_olist__order_items')
+        rows:
+          - {order_id: paid_later, order_item_number: 1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: unpaid, order_item_number: 1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('int_orders__delivery_metrics')
+        rows:
+          - {order_id: paid_later, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: unpaid, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('int_order_payments__aggregated_to_orders')
+        rows:
+          - {order_id: paid_later, total_payment_value: 10.00, _ingested_at: "2026-12-02 00:00:00"}
+      - input: ref('stg_olist__customers')
+        rows: []
+      - input: ref('dim_customer')
+        rows: []
+      - input: ref('dim_product')
+        rows: []
+      - input: ref('dim_seller')
+        rows: []
+    expect:
+      rows:
+        - {order_id: paid_later, order_item_number: 1, allocated_payment_value: 10.00}
+
+  - name: incremental_run_revisits_rows_on_the_unknown_member
+    description: >
+      A row stored with the unknown member's key ('-1') is looked up again on
+      every run, although nothing new arrived for its order.
+
+      How a row gets there: the fact was built when dim_seller did not have
+      the seller yet (the fact built alone, or a load that committed in the
+      middle of a build). The dimension catches up on the next build, but no
+      bronze row of that order is new, so the three load-time branches of the
+      filter would never select it again.
+
+      `this` says the table holds two orders, both fully loaded: `repaired`
+      with seller_key '-1', `fine` with a real key. dim_seller now has the
+      seller. Only `repaired` comes back, with the real key. The product and
+      customer keys come back as '-1' because those dimensions are empty in
+      this test; what a run stores is always what the dimensions say now.
+    model: fct_order_items
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select
+              'repaired' as order_id,
+              'a-customer' as customer_key,
+              'a-product' as product_key,
+              '-1' as seller_key,
+              timestamp '2026-12-01 00:00:00' as _orders_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _items_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _payments_ingested_at
+          union all
+          select
+              'fine' as order_id,
+              'a-customer' as customer_key,
+              'a-product' as product_key,
+              'a-seller' as seller_key,
+              timestamp '2026-12-01 00:00:00' as _orders_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _items_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _payments_ingested_at
+      - input: ref('stg_olist__order_items')
+        rows:
+          - {order_id: repaired, order_item_number: 1, seller_id: s1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: fine, order_item_number: 1, seller_id: s1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('int_orders__delivery_metrics')
+        rows:
+          - {order_id: repaired, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: fine, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('int_order_payments__aggregated_to_orders')
+        rows:
+          - {order_id: repaired, total_payment_value: 10.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: fine, total_payment_value: 10.00, _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('dim_seller')
+        rows:
+          - {seller_key: seller-s1, seller_id: s1, valid_from: "1900-01-01", valid_to: "9999-12-31"}
+      - input: ref('stg_olist__customers')
+        rows: []
+      - input: ref('dim_customer')
+        rows: []
+      - input: ref('dim_product')
+        rows: []
+    expect:
+      rows:
+        - {order_id: repaired, order_item_number: 1, seller_key: seller-s1}

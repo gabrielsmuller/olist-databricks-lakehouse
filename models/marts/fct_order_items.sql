@@ -84,10 +84,25 @@
 --     longer equal a full rebuild. With 'fail' dbt stops before writing and
 --     asks for a deliberate `--full-refresh`.
 --
+--   * ROWS ON THE UNKNOWN MEMBER are recomputed on every run, new bronze
+--     rows or not. A row can be stored with '-1' because its dimension had
+--     not seen the customer, product or seller yet (see below), and nothing
+--     new would ever arrive to bring that order back. Re-selecting it lets
+--     the next run repair it.
+--
 -- Always build this model together with what it reads
--- (`dbt build`, or `--select +fct_order_items`). A run of the fact alone,
--- before the dimensions have seen the new data, would store the unknown
--- member's key on new rows, and no later run would come back to fix them.
+-- (`dbt build`, or `--select +fct_order_items`). The dimensions are tables,
+-- and the fact reads whatever they hold when it runs. Built alone, before
+-- the dimensions have seen the new data, it stores:
+--
+--   * the unknown member's key for a customer, product or seller the
+--     dimension does not have yet. The next run repairs it (last point
+--     above), and until then a test warns.
+--   * a real but OUTDATED version key, for a sale made after a seller moved
+--     when dim_seller does not have the new version yet. Nothing repairs
+--     that one: the row looks complete, and no later run revisits it.
+--     tests/fct_order_items__keys_are_valid_on_purchase_date.sql fails, and
+--     the cure is a --full-refresh.
 
 {{
     config(
@@ -153,6 +168,20 @@ with
         select order_id
         from {{ ref('int_order_payments__aggregated_to_orders') }}
         where _ingested_at > (select loaded_through.payments_ingested_at from loaded_through)
+
+        union distinct
+
+        -- Orders already stored with the unknown member's key in any of the
+        -- three dimension keys. No bronze row is new for them, so the three
+        -- lists above would never bring them back; this one does, and the
+        -- joins below look the dimensions up again. If the dimension now has
+        -- the row, the key is repaired. If it still has not, the same '-1'
+        -- is written again, which is also what a full rebuild would store.
+        -- The price is one read of three columns of this table per run, and
+        -- today it returns nothing.
+        select order_id
+        from {{ this }}
+        where {{ unknown_key() }} in (customer_key, product_key, seller_key)
 
     ),
 

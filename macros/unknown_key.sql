@@ -26,11 +26,14 @@
     are built WITHOUT those tests: `dbt build --select marts` or `dbt run`.
     It is a safety net for those runs, not the first line of defence.
 
-    The incremental fact adds a reason to care: a row stored with '-1' stays
-    that way, because later runs only revisit orders with new bronze rows.
-    That is why the fact must be built together with its dimensions
-    (`--select +fct_order_items`), never alone; and why a row that did land
-    on '-1' needs a full refresh of the fact once the dimension is fixed.
+    The incremental fact adds a reason to care: later runs only revisit
+    orders with new bronze rows, so a row stored with '-1' would keep it
+    even after the dimension has caught up. The fact therefore re-selects,
+    on every run, the orders that hold '-1' in any key and looks them up
+    again (the last branch of changed_orders in fct_order_items.sql). A row
+    that landed on '-1' because the fact was built before its dimensions is
+    repaired by the next run; a row whose customer, product or seller is
+    really missing is recomputed every time and stays on '-1'.
 
     In the type 2 dimensions (dim_seller, dim_product) the unknown member is
     one more "version": valid from scd2_first_valid_from() to
