@@ -1,0 +1,81 @@
+version: 2
+
+# Descriptions for the project's macros and generic tests, for the docs site.
+# The comment at the top of each .sql file is the full explanation; these
+# are the summaries. (dbt registers a generic test `{% test x %}` as a macro
+# named `test_x`, which is the name to use here.)
+
+macros:
+  - name: generate_schema_name
+    description: >
+      Decides which schema a model is built in. Overrides dbt's built-in
+      rule: the bare names silver, gold and snapshots are used on the prod
+      target only; every other target gets its own prefix (dev_silver,
+      ci_pr42_gold).
+  - name: unknown_key
+    description: >
+      The surrogate key ('-1') of the "unknown" member that dim_customer,
+      dim_product and dim_seller carry. A fact row whose natural key finds
+      no dimension row points at it instead of holding a null.
+  - name: scd2_first_valid_from
+    description: Start date (1900-01-01) of the first version of every id in a type 2 dimension.
+  - name: scd2_open_valid_to
+    description: >
+      End date (9999-12-31) of the current version of every id in a type 2
+      dimension, meaning "not ended". A real date, not null, so the
+      point-in-time join needs no coalesce.
+  - name: clean_text
+    description: Trims a text column, collapses runs of whitespace to one space, lower-cases it, and turns an empty result into null.
+  - name: trim_whitespace
+    description: Removes whitespace of every kind (spaces, tabs, line breaks) from both ends; empty becomes null. For free text.
+  - name: strip_accents
+    description: Replaces accented Latin letters by their plain form, to compare city names written both ways.
+  - name: all_columns_equal
+    description: >
+      Builds a null-safe "these columns are equal on both sides" condition
+      for a list of columns. Used by the snapshot_agrees_with_versions test.
+  - name: assert_same_rows
+    description: >
+      An operation (`dbt run-operation`): compares two tables by row count
+      and by a checksum of every column of every row, and fails if they
+      differ. scripts/verify-incremental.ps1 uses it to prove that the
+      incremental fact equals a rebuild from scratch.
+    arguments:
+      - name: a
+        type: string
+        description: First table, as schema.table in the target's catalog.
+      - name: b
+        type: string
+        description: Second table, as schema.table.
+      - name: key
+        type: string
+        description: Column that identifies a row in both tables.
+  - name: drop_ci_schemas
+    description: >
+      An operation: drops the three schemas a `ci` build created
+      (<prefix>_silver, _gold, _snapshots). Refuses to run on any other
+      target.
+  - name: test_one_load_per_source_file
+    description: >
+      Generic test. Every bronze file must have been loaded by exactly one
+      COPY INTO: one _ingested_at per _source_file. Catches a file loaded
+      twice.
+  - name: test_row_count_matches
+    description: Generic test. The model has as many rows as another model, plus an optional fixed number.
+  - name: test_sum_matches
+    description: Generic test. The sum of a column equals the sum of an expression in a parent model, exactly.
+  - name: test_validity_covers_all_time
+    description: >
+      Generic test for a type 2 model. Per id: the first version starts at
+      scd2_first_valid_from, the last ends at scd2_open_valid_to, and
+      exactly one row is current.
+  - name: test_is_latest_version_of
+    description: >
+      Generic test. The row flagged current (highest batch number) is also
+      the row that arrived last, so the two definitions of "current" used in
+      the project agree.
+  - name: test_snapshot_agrees_with_versions
+    description: >
+      Generic test. Every row of a dbt snapshot pairs with a bronze version
+      of the same id and load time and holds the same attribute values; open
+      and closed rows match what bronze says.

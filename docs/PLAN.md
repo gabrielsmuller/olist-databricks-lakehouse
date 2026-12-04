@@ -55,6 +55,13 @@ Two goals, equally weighted:
   refresh of the fact. Details in [GOLD.md](GOLD.md#history-type-2-dimensions).
 - **dbt layers.** `staging` (one model per source table: rename, cast, deduplicate),
   `intermediate` (joins and business logic), `marts` (star schema plus one wide table).
+- **The fact is incremental; nothing else is** (decided in Phase 5b). `fct_order_items`
+  recomputes the whole orders that have a new row in bronze orders, items or payments,
+  each source compared with its own high-water mark, and merges them on its key. The
+  dimensions and `obt_orders` stay full rebuilds: small, dependent on all orders, and a
+  rebuilt table is the reference the incremental one is checked against. A script
+  proves the incremental table equal to a rebuild, row by row. Details in
+  [INCREMENTAL.md](INCREMENTAL.md).
 - **Star schema.** `fct_order_items` at order-item grain, with `dim_customer`,
   `dim_product`, `dim_seller`, `dim_date`, and `obt_orders` for dashboards.
   `dim_seller` and `dim_product` are type 2 (one row per version, key = hash of the id
@@ -81,9 +88,13 @@ review session with fresh context. Phases run one at a time because they share f
 | 3 | Silver | Staging and intermediate models, with generic tests | `ref`/`source`, materializations, the DAG, tests |
 | 4 | Gold | Star schema and `obt_orders`, with relationship and grain tests | Dimensional modelling, surrogate keys, fan-out |
 | 5a | History | Type 2 `dim_seller` and `dim_product` derived from bronze, effective dates in a seed, the fact's point-in-time join, dbt snapshots side by side | SCD2, validity ranges, effective vs load time, seeds, snapshots |
-| 5b | The gaps | Incremental fact, a held-back month landed, change batch 2, unit tests, source freshness, docs site | `is_incremental()`, merge strategy, watermarks, unit tests |
+| 5b | The gaps | Incremental fact proved equal to a full rebuild, 2018-06 landed in pieces, change batch 2 captured by the snapshots, unit tests, source freshness reviewed, docs site with an exposure | `is_incremental()`, merge strategy, watermarks, late-arriving data, `on_schema_change`, unit tests, doc blocks, exposures |
 | 6 | Automation | Scheduled Databricks job; GitHub Actions running `dbt build` on each pull request | Jobs, CI for data, slim CI with `state:modified` |
 | 7 | Output | Dashboard (sales by month, delivery delays, review scores); README with architecture diagram | AI/BI dashboards, presenting a project |
+
+**Status (4 December 2026):** phases 1 to 5a are merged; 5b is in review. Bronze holds
+purchases through 2018-06 and change batches 1 and 2. Four months (2018-07 to 2018-10)
+are held back for the scheduled job of Phase 6.
 
 Phase 5 was split in two pull requests because history and incremental loading each
 change how the fact is built, and each is easier to review and to study alone. 5a

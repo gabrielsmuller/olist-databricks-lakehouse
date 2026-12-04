@@ -64,6 +64,22 @@ column types. The diagram, the key design, the payment allocation rule, how hist
 effective dates and dbt snapshots work, and example queries are in
 [docs/GOLD.md](docs/GOLD.md).
 
+The fact table is loaded **incrementally**: each run recomputes only the orders that
+have new rows in bronze and merges them in, so a payment that lands a day after its
+order still reaches the right rows. To land the next month and build:
+
+```powershell
+python ingestion\load_bronze.py --from 2018-07 --through 2018-07 --skip-dimensions
+dbt build
+```
+
+`scripts\verify-incremental.ps1` proves that the incrementally loaded table equals a
+rebuild from scratch, by row count and by a checksum of every row; it was run after each
+step of landing June 2018 in pieces. Unit tests pin the logic that real data cannot
+(rounding, date boundaries, the incremental branch), and `dbt docs generate` builds a
+browsable documentation site with lineage down to the planned dashboard. All of this is
+explained in [docs/INCREMENTAL.md](docs/INCREMENTAL.md).
+
 ## Where things get built
 
 Every target reads the same raw tables in the `bronze` schema. What differs is where

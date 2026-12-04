@@ -1,0 +1,53 @@
+version: 2
+
+# Descriptions for the singular tests (the .sql files in this folder), so
+# that they show up with an explanation in the docs site. The full reasoning
+# is in the comment at the top of each file; this is the one-paragraph form.
+#
+# A singular test needs no YAML to run. An entry here only adds metadata.
+
+data_tests:
+  - name: bronze__order_months_are_complete
+    description: >
+      Warns when a purchase month has an orders file in bronze but lacks its
+      items, payments or reviews file: the sign of a load that stopped
+      half-way. One row per missing (month, table). A month whose orders are
+      all canceled or unavailable is not expected to have an items file. A
+      warning, because the data that did arrive is still built correctly and
+      the next loader run completes the month.
+  - name: change_batches__effective_dates_increase
+    description: >
+      Effective dates in seeds/change_batches.csv must increase with the
+      batch number; otherwise a later version would start before an earlier
+      one and the validity ranges would overlap.
+  - name: change_batches__match_bronze_batches
+    description: >
+      The change batches present in bronze and the rows of the seed must be
+      the same set. A batch with no seed row would have versions with no
+      valid_from.
+  - name: dim_date__known_dates
+    description: >
+      Four hand-computed calendar days compared with dim_date, attribute by
+      attribute. Catches a calendar function that returns the right type and
+      the wrong value, which a contract cannot.
+  - name: fct_order_items__agrees_with_obt_orders
+    description: >
+      The incremental fact against the fully rebuilt obt_orders, order by
+      order: item count, order value, allocated payment, status, purchase
+      time and customer. The cheap, every-build guard against the
+      incremental fact drifting from what a rebuild would give.
+  - name: fct_order_items__allocated_payment_adds_up_to_order
+    description: >
+      For every order with items, the payment allocated to its items adds up
+      to exactly what was paid for the order, to the cent.
+  - name: fct_order_items__keys_are_valid_on_purchase_date
+    description: >
+      Every seller_key and product_key stored in the fact names a version of
+      the right id that was valid on the purchase date. The one test that
+      fails if the point-in-time join is replaced by is_current, or if a
+      back-dated change batch lands without a full refresh of the fact.
+  - name: order_items__match_exactly_one_dimension_version
+    description: >
+      Every sold item finds exactly one seller version and one product
+      version on its purchase date: the dimensions' ranges neither overlap
+      nor leave a gap where a sale falls.

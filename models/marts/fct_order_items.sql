@@ -16,7 +16,7 @@
 -- and freight totals equal the staging totals to the cent.
 --
 -- ORDERS WITH NO ITEMS have no row here: there is no item to describe. They
--- are 670 of the landed orders (775 in the full dataset), mostly unavailable
+-- are 677 of the orders landed so far (775 in the full dataset), mostly unavailable
 -- or canceled. They are all in obt_orders, with item_count = 0.
 --
 -- ORDER-LEVEL VALUES. A value that belongs to the whole order is repeated on
@@ -58,10 +58,145 @@
 -- A natural id with no match in its dimension gets the unknown member's key
 -- instead of a null, so the row stays in every total (macros/unknown_key.sql).
 -- It does not happen today; a test warns if it ever does.
+--
+-- INCREMENTAL. This is the one model in the project that is not rebuilt from
+-- scratch on every run. The first build (or any run with --full-refresh)
+-- creates the table from all of bronze. Every later run computes only the
+-- orders that something new has arrived for, and MERGES them into the table.
+-- docs/INCREMENTAL.md is the long version; the short one:
+--
+--   * is_incremental() is true when the table already exists and the run is
+--     not a --full-refresh. The Jinja blocks guarded by it are simply left
+--     out of the SQL on a first build, so the same file is both queries.
+--   * WHAT IS NEW is decided per source table. Orders, items and payments are
+--     each loaded by their own statement at their own time (docs/BRONZE.md),
+--     so each is compared with its own high-water mark, read from this table:
+--     "items loaded after the newest item load already in here", and so on.
+--   * WHOLE ORDERS are recomputed, never single rows. The payment is split
+--     across all items of an order, so a payment that arrives late changes
+--     the allocation on item rows that are already stored.
+--   * MERGE on order_item_key: a recomputed row that is already in the table
+--     replaces it, a new one is inserted. Nothing is ever deleted, and
+--     nothing needs to be: bronze is append-only, so an order cannot lose an
+--     item or a payment.
+--   * on_schema_change = 'fail'. A column added to this file would otherwise
+--     be filled for new rows and null for old ones, and the table would no
+--     longer equal a full rebuild. With 'fail' dbt stops before writing and
+--     asks for a deliberate `--full-refresh`.
+--
+--   * ROWS ON THE UNKNOWN MEMBER are recomputed on every run, new bronze
+--     rows or not. A row can be stored with '-1' because its dimension had
+--     not seen the customer, product or seller yet (see below), and nothing
+--     new would ever arrive to bring that order back. Re-selecting it lets
+--     the next run repair it.
+--
+-- Always build this model together with what it reads
+-- (`dbt build`, or `--select +fct_order_items`). The dimensions are tables,
+-- and the fact reads whatever they hold when it runs. Built alone, before
+-- the dimensions have seen the new data, it stores:
+--
+--   * the unknown member's key for a customer, product or seller the
+--     dimension does not have yet. The next run repairs it (last point
+--     above), and until then a test warns.
+--   * a real but OUTDATED version key, for a sale made after a seller moved
+--     when dim_seller does not have the new version yet. Nothing repairs
+--     that one: the row looks complete, and no later run revisits it.
+--     tests/fct_order_items__keys_are_valid_on_purchase_date.sql fails, and
+--     the cure is a --full-refresh.
 
-with items as (
+{{
+    config(
+        materialized='incremental',
+        incremental_strategy='merge',
+        unique_key='order_item_key',
+        on_schema_change='fail'
+    )
+}}
+
+with
+
+{% if is_incremental() %}
+
+    -- The high-water marks: for each of the three sources, the newest load
+    -- time that already reached this table (`this` in Jinja is the table as it
+    -- stands before this run).
+    --
+    -- Why read them from the target and not from the clock or a control
+    -- table: a mark moves only when rows really arrive here. If a run fails,
+    -- nothing was merged, the marks have not moved, and the next run picks
+    -- the same rows up again. The worst a stale mark can do is repeat work;
+    -- it cannot skip any.
+    --
+    -- max() ignores nulls and returns null on an empty column, and a
+    -- comparison with null selects nothing, hence the coalesce to a date
+    -- before any load.
+    loaded_through as (
+
+        select
+            coalesce(max(_orders_ingested_at), timestamp '1900-01-01') as orders_ingested_at,
+            coalesce(max(_items_ingested_at), timestamp '1900-01-01') as items_ingested_at,
+            coalesce(max(_payments_ingested_at), timestamp '1900-01-01') as payments_ingested_at
+        from {{ this }}
+
+    ),
+
+    -- Every order that has a new row in ANY of the three sources. `union
+    -- distinct` (not `union all`) removes the duplicates: a freshly landed month
+    -- appears in all three lists.
+    --
+    -- Reviews are not in the list on purpose: no column of this table comes
+    -- from a review, so a new review cannot change any row here. (obt_orders
+    -- has the review columns, and is rebuilt in full.)
+    --
+    -- `>` and not `>=`: one COPY INTO stamps all its rows with one time and
+    -- commits them together, so rows carrying the mark's own time are
+    -- already here.
+    changed_orders as (
+
+        select order_id
+        from {{ ref('int_orders__delivery_metrics') }}
+        where _ingested_at > (select loaded_through.orders_ingested_at from loaded_through)
+
+        union distinct
+
+        select order_id
+        from {{ ref('stg_olist__order_items') }}
+        where _ingested_at > (select loaded_through.items_ingested_at from loaded_through)
+
+        union distinct
+
+        select order_id
+        from {{ ref('int_order_payments__aggregated_to_orders') }}
+        where _ingested_at > (select loaded_through.payments_ingested_at from loaded_through)
+
+        union distinct
+
+        -- Orders already stored with the unknown member's key in any of the
+        -- three dimension keys. No bronze row is new for them, so the three
+        -- lists above would never bring them back; this one does, and the
+        -- joins below look the dimensions up again. If the dimension now has
+        -- the row, the key is repaired. If it still has not, the same '-1'
+        -- is written again, which is also what a full rebuild would store.
+        -- The price is one read of three columns of this table per run, and
+        -- today it returns nothing.
+        select order_id
+        from {{ this }}
+        where {{ unknown_key() }} in (customer_key, product_key, seller_key)
+
+    ),
+
+{% endif %}
+
+-- All items of the orders to (re)compute. This is the only place the
+-- incremental filter is applied: everything below starts from these rows
+-- and reaches orders, payments and dimensions through joins on their keys,
+-- so restricting the items restricts the whole query.
+items as (
 
     select * from {{ ref('stg_olist__order_items') }}
+    {% if is_incremental() %}
+        where order_id in (select changed_orders.order_id from changed_orders)
+    {% endif %}
 
 ),
 
@@ -253,13 +388,13 @@ joined as (
         -- dataset): nothing was recorded, which is not the same as 0 paid.
         cast(item_shares.allocated_payment_value as decimal(10, 2)) as allocated_payment_value,
 
-        -- WATERMARKS for the incremental load (Phase 5b). A row here is built
-        -- from three bronze tables, and each is loaded by its own statement
-        -- at its own time, so there is one load time per table. An
-        -- incremental run must compare each table's new rows with that
-        -- table's own column: "items newer than max(_items_ingested_at)",
-        -- and so on. _ingested_at is the latest of the three, a convenience
-        -- for "when did this row last change"; greatest() skips nulls.
+        -- WATERMARKS for the incremental load. A row here is built from
+        -- three bronze tables, and each is loaded by its own statement at
+        -- its own time, so there is one load time per table. The maximum of
+        -- each column is that source's high-water mark (see loaded_through
+        -- at the top). _ingested_at is the latest of the three, a
+        -- convenience for "when did this row last change"; greatest() skips
+        -- nulls.
         item_shares._ingested_at as _items_ingested_at,
         orders._ingested_at as _orders_ingested_at,
         item_shares._payments_ingested_at,

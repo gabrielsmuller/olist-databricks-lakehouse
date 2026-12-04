@@ -1,0 +1,475 @@
+version: 2
+
+# UNIT TESTS. A different animal from the `data_tests` in _marts__models.yml.
+#
+#   data test   runs AFTER a model is built and looks at the real rows in the
+#               warehouse. It answers "is the data we have right now sane?".
+#               It can only fail on a case the data happens to contain.
+#   unit test   runs BEFORE the model is built and never reads real data. You
+#               write a few made-up input rows (`given`) and the rows the
+#               model must turn them into (`expect`). dbt runs the model's SQL
+#               over the made-up rows and compares. It answers "does this
+#               logic do what I think, including in cases the data does not
+#               contain yet?".
+#
+# So unit tests are for LOGIC with edges: rounding, boundaries, null
+# handling, branches. Each one below pins a rule that the real data cannot
+# protect, because the case is rare or does not occur at all:
+#
+#   * no landed sale of a changed seller or product falls exactly on the
+#     day its new version starts, on the product side;
+#   * no order has items that are all worth 0;
+#   * no seller or product has three versions;
+#   * the incremental branch of the SQL only runs on the second build.
+#
+# How to read one:
+#
+#   given    one entry per model the SQL reads. Only the columns that matter
+#            to the case are written; dbt fills every other column with
+#            null. `rows: []` means "this input is empty".
+#   expect   the rows the model must return, again only the columns under
+#            test. Row order does not matter.
+#   overrides.macros.is_incremental
+#            unit tests do not build the model, so dbt cannot know which
+#            branch of `{% if is_incremental() %}` to take. It is stated in
+#            every test here: false for the full-build query, true for the
+#            incremental one.
+#
+# Run them alone with:   dbt test --select "test_type:unit"
+# In a `dbt build` they run just before their model, and a failure skips the
+# model: wrong logic never reaches the table. They are queries on the
+# warehouse (a few seconds each), over rows written in this file.
+
+unit_tests:
+
+  # ------------------------------------------------------------------
+  # Payment allocation
+  # ------------------------------------------------------------------
+
+  - name: allocation_gives_the_rounding_remainder_to_one_item
+    description: >
+      100.00 paid for three items of equal value. A third each is 33.333...,
+      which rounds to 33.33 three times and loses a cent. The model rounds
+      the RUNNING total instead (33.33, 66.67, 100.00) and takes
+      differences, so the pieces are 33.33, 33.34, 33.33 and add up to
+      exactly 100.00. Order "uneven" checks the plain proportional case:
+      items worth 30, 30 and 40 share 50.00 as 15, 15 and 20.
+    model: fct_order_items
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('stg_olist__order_items')
+        rows:
+          - {order_id: thirds, order_item_number: 1, item_price: 10.00, freight_value: 0.00}
+          - {order_id: thirds, order_item_number: 2, item_price: 10.00, freight_value: 0.00}
+          - {order_id: thirds, order_item_number: 3, item_price: 10.00, freight_value: 0.00}
+          - {order_id: uneven, order_item_number: 1, item_price: 25.00, freight_value: 5.00}
+          - {order_id: uneven, order_item_number: 2, item_price: 30.00, freight_value: 0.00}
+          - {order_id: uneven, order_item_number: 3, item_price: 30.00, freight_value: 10.00}
+      - input: ref('int_order_payments__aggregated_to_orders')
+        rows:
+          - {order_id: thirds, total_payment_value: 100.00}
+          - {order_id: uneven, total_payment_value: 50.00}
+      - input: ref('int_orders__delivery_metrics')
+        rows:
+          - {order_id: thirds, purchased_at: "2018-03-10 09:00:00"}
+          - {order_id: uneven, purchased_at: "2018-03-10 09:00:00"}
+      - input: ref('stg_olist__customers')
+        rows: []
+      - input: ref('dim_customer')
+        rows: []
+      - input: ref('dim_product')
+        rows: []
+      - input: ref('dim_seller')
+        rows: []
+    expect:
+      rows:
+        - {order_id: thirds, order_item_number: 1, item_total_value: 10.00, allocated_payment_value: 33.33}
+        - {order_id: thirds, order_item_number: 2, item_total_value: 10.00, allocated_payment_value: 33.34}
+        - {order_id: thirds, order_item_number: 3, item_total_value: 10.00, allocated_payment_value: 33.33}
+        - {order_id: uneven, order_item_number: 1, item_total_value: 30.00, allocated_payment_value: 15.00}
+        - {order_id: uneven, order_item_number: 2, item_total_value: 30.00, allocated_payment_value: 15.00}
+        - {order_id: uneven, order_item_number: 3, item_total_value: 40.00, allocated_payment_value: 20.00}
+
+  - name: allocation_splits_evenly_when_items_are_worth_nothing
+    description: >
+      An order whose items are all worth 0 has no proportions to split by
+      (it would be a division by zero), so the payment is split evenly by
+      position. 10.01 over two items: 5.01 and 5.00, still 10.01 in all. No
+      such order exists in the data; this is the only thing that exercises
+      the guard.
+    model: fct_order_items
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('stg_olist__order_items')
+        rows:
+          - {order_id: free, order_item_number: 1, item_price: 0.00, freight_value: 0.00}
+          - {order_id: free, order_item_number: 2, item_price: 0.00, freight_value: 0.00}
+      - input: ref('int_order_payments__aggregated_to_orders')
+        rows:
+          - {order_id: free, total_payment_value: 10.01}
+      - input: ref('int_orders__delivery_metrics')
+        rows:
+          - {order_id: free, purchased_at: "2018-03-10 09:00:00"}
+      - input: ref('stg_olist__customers')
+        rows: []
+      - input: ref('dim_customer')
+        rows: []
+      - input: ref('dim_product')
+        rows: []
+      - input: ref('dim_seller')
+        rows: []
+    expect:
+      rows:
+        - {order_id: free, order_item_number: 1, allocated_payment_value: 5.01}
+        - {order_id: free, order_item_number: 2, allocated_payment_value: 5.00}
+
+  - name: allocation_is_null_when_the_order_has_no_payment
+    description: >
+      An order with items and no payment row keeps its items, with nothing
+      allocated: null, not 0. "Nothing recorded" is not "paid nothing". This
+      is also what an item row looks like when a month's items have landed
+      and its payments have not (see the incremental test below).
+    model: fct_order_items
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('stg_olist__order_items')
+        rows:
+          - {order_id: unpaid, order_item_number: 1, item_price: 20.00, freight_value: 5.00}
+      - input: ref('int_order_payments__aggregated_to_orders')
+        rows: []
+      - input: ref('int_orders__delivery_metrics')
+        rows:
+          - {order_id: unpaid, purchased_at: "2018-03-10 09:00:00"}
+      - input: ref('stg_olist__customers')
+        rows: []
+      - input: ref('dim_customer')
+        rows: []
+      - input: ref('dim_product')
+        rows: []
+      - input: ref('dim_seller')
+        rows: []
+    expect:
+      rows:
+        - {order_id: unpaid, order_item_number: 1, item_total_value: 25.00, allocated_payment_value: null}
+
+  # ------------------------------------------------------------------
+  # The point-in-time join to the type 2 dimensions
+  # ------------------------------------------------------------------
+  #
+  # A version is valid on  valid_from <= purchase date < valid_to.  The day a
+  # new version starts belongs to the NEW version; the day before, to the
+  # old one. Writing `>` and `<=` instead would pass every data test today,
+  # because no landed sale of a changed product falls on such a day. These
+  # two tests are what holds the boundary in place.
+  #
+  # The dimension keys are made-up labels (seller-v1...), so the expected
+  # rows read as "which version did this sale get".
+
+  - name: seller_version_is_the_one_valid_on_the_purchase_date
+    description: >
+      One seller with three versions, changing on 2018-06-01 and on
+      2018-07-01, and five sales: the last minute of the day before the
+      first change (old version: the comparison is on the DATE), midnight on
+      the day of the change (new version), a day in the middle, the day of
+      the second change, and a seller that is not in the dimension (the
+      unknown member, '-1').
+    model: fct_order_items
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('stg_olist__order_items')
+        rows:
+          - {order_id: day_before, order_item_number: 1, seller_id: s1, item_price: 1.00, freight_value: 0.00}
+          - {order_id: on_the_day, order_item_number: 1, seller_id: s1, item_price: 1.00, freight_value: 0.00}
+          - {order_id: in_between, order_item_number: 1, seller_id: s1, item_price: 1.00, freight_value: 0.00}
+          - {order_id: second_change, order_item_number: 1, seller_id: s1, item_price: 1.00, freight_value: 0.00}
+          - {order_id: stranger, order_item_number: 1, seller_id: nobody, item_price: 1.00, freight_value: 0.00}
+      - input: ref('int_orders__delivery_metrics')
+        rows:
+          - {order_id: day_before, purchased_at: "2018-05-31 23:59:59"}
+          - {order_id: on_the_day, purchased_at: "2018-06-01 00:00:00"}
+          - {order_id: in_between, purchased_at: "2018-06-17 12:00:00"}
+          - {order_id: second_change, purchased_at: "2018-07-01 08:30:00"}
+          - {order_id: stranger, purchased_at: "2018-06-17 12:00:00"}
+      - input: ref('dim_seller')
+        rows:
+          - {seller_key: seller-v1, seller_id: s1, valid_from: "1900-01-01", valid_to: "2018-06-01"}
+          - {seller_key: seller-v2, seller_id: s1, valid_from: "2018-06-01", valid_to: "2018-07-01"}
+          - {seller_key: seller-v3, seller_id: s1, valid_from: "2018-07-01", valid_to: "9999-12-31"}
+      - input: ref('dim_product')
+        rows: []
+      - input: ref('int_order_payments__aggregated_to_orders')
+        rows: []
+      - input: ref('stg_olist__customers')
+        rows: []
+      - input: ref('dim_customer')
+        rows: []
+    expect:
+      rows:
+        - {order_id: day_before, purchase_date: "2018-05-31", seller_key: seller-v1}
+        - {order_id: on_the_day, purchase_date: "2018-06-01", seller_key: seller-v2}
+        - {order_id: in_between, purchase_date: "2018-06-17", seller_key: seller-v2}
+        - {order_id: second_change, purchase_date: "2018-07-01", seller_key: seller-v3}
+        - {order_id: stranger, purchase_date: "2018-06-17", seller_key: "-1"}
+
+  - name: product_version_is_the_one_valid_on_the_purchase_date
+    description: >
+      The same five cases on the product side, which has its own join
+      condition and could be wrong on its own.
+    model: fct_order_items
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('stg_olist__order_items')
+        rows:
+          - {order_id: day_before, order_item_number: 1, product_id: p1, item_price: 1.00, freight_value: 0.00}
+          - {order_id: on_the_day, order_item_number: 1, product_id: p1, item_price: 1.00, freight_value: 0.00}
+          - {order_id: in_between, order_item_number: 1, product_id: p1, item_price: 1.00, freight_value: 0.00}
+          - {order_id: second_change, order_item_number: 1, product_id: p1, item_price: 1.00, freight_value: 0.00}
+          - {order_id: stranger, order_item_number: 1, product_id: nothing, item_price: 1.00, freight_value: 0.00}
+      - input: ref('int_orders__delivery_metrics')
+        rows:
+          - {order_id: day_before, purchased_at: "2018-05-31 23:59:59"}
+          - {order_id: on_the_day, purchased_at: "2018-06-01 00:00:00"}
+          - {order_id: in_between, purchased_at: "2018-06-17 12:00:00"}
+          - {order_id: second_change, purchased_at: "2018-07-01 08:30:00"}
+          - {order_id: stranger, purchased_at: "2018-06-17 12:00:00"}
+      - input: ref('dim_product')
+        rows:
+          - {product_key: product-v1, product_id: p1, valid_from: "1900-01-01", valid_to: "2018-06-01"}
+          - {product_key: product-v2, product_id: p1, valid_from: "2018-06-01", valid_to: "2018-07-01"}
+          - {product_key: product-v3, product_id: p1, valid_from: "2018-07-01", valid_to: "9999-12-31"}
+      - input: ref('dim_seller')
+        rows: []
+      - input: ref('int_order_payments__aggregated_to_orders')
+        rows: []
+      - input: ref('stg_olist__customers')
+        rows: []
+      - input: ref('dim_customer')
+        rows: []
+    expect:
+      rows:
+        - {order_id: day_before, purchase_date: "2018-05-31", product_key: product-v1}
+        - {order_id: on_the_day, purchase_date: "2018-06-01", product_key: product-v2}
+        - {order_id: in_between, purchase_date: "2018-06-17", product_key: product-v2}
+        - {order_id: second_change, purchase_date: "2018-07-01", product_key: product-v3}
+        - {order_id: stranger, purchase_date: "2018-06-17", product_key: "-1"}
+
+  # ------------------------------------------------------------------
+  # The incremental branch
+  # ------------------------------------------------------------------
+
+  - name: incremental_run_recomputes_every_order_with_a_new_row
+    description: >
+      The incremental query, with `this` (the table as it stands) mocked to
+      say: everything loaded up to 1 December is already here. Five orders,
+      one for each way an order can be picked up, and one that must not be:
+
+        settled       nothing new since then. Must NOT be returned.
+        late_payment  order and both items are old, its payment arrived on
+                      5 December. BOTH items must come back, now with their
+                      allocation: this is why whole orders are recomputed.
+        new_no_pay    order and item arrived on 5 December, payment not yet.
+                      Returned with a null allocation.
+        order_only    the order row arrived on 5 December, its item is old.
+                      Returned as well (a new order row counts).
+        late_item     order, item 1 and payment are old; item 2 arrived on
+                      5 December. BOTH items come back, and the payment is
+                      split again: item 1 no longer gets all of it.
+
+      Each of late_payment, order_only and late_item has exactly ONE new row,
+      in a different source, so each stands for one branch of the filter:
+      remove a branch from the model and exactly one order goes missing.
+
+      Note what `expect` is for an incremental model: the rows the QUERY
+      returns, which dbt then merges into the table. It is not the table
+      after the merge, so `settled` is absent here and still in the table.
+
+      The `this` fixture is written as SQL (`format: sql`) and holds only the
+      columns the query reads from it: the three load times, and the order id
+      and dimension keys (read by the branch that revisits rows on the
+      unknown member; the keys here are ordinary ones, so that branch selects
+      nothing in this test). The usual dictionary format would make dbt look
+      up the real table's columns, and fail in a schema where the table has
+      not been built yet (a pull request's CI schema).
+    model: fct_order_items
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select
+              'settled' as order_id,
+              'a-customer' as customer_key,
+              'a-product' as product_key,
+              'a-seller' as seller_key,
+              timestamp '2026-12-01 00:00:00' as _orders_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _items_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _payments_ingested_at
+      - input: ref('stg_olist__order_items')
+        rows:
+          - {order_id: settled, order_item_number: 1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: late_item, order_item_number: 1, item_price: 30.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: late_item, order_item_number: 2, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-05 00:00:00"}
+          - {order_id: late_payment, order_item_number: 1, item_price: 30.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: late_payment, order_item_number: 2, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: new_no_pay, order_item_number: 1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-05 00:00:00"}
+          - {order_id: order_only, order_item_number: 1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('int_orders__delivery_metrics')
+        rows:
+          - {order_id: settled, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: late_payment, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: new_no_pay, purchased_at: "2018-06-02 10:00:00", _ingested_at: "2026-12-05 00:00:00"}
+          - {order_id: order_only, purchased_at: "2018-06-02 10:00:00", _ingested_at: "2026-12-05 00:00:00"}
+          - {order_id: late_item, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('int_order_payments__aggregated_to_orders')
+        rows:
+          - {order_id: settled, total_payment_value: 10.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: late_item, total_payment_value: 20.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: late_payment, total_payment_value: 44.00, _ingested_at: "2026-12-05 00:00:00"}
+          - {order_id: order_only, total_payment_value: 10.00, _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('stg_olist__customers')
+        rows: []
+      - input: ref('dim_customer')
+        rows: []
+      - input: ref('dim_product')
+        rows: []
+      - input: ref('dim_seller')
+        rows: []
+    expect:
+      rows:
+        - {order_id: late_payment, order_item_number: 1, allocated_payment_value: 33.00}
+        - {order_id: late_payment, order_item_number: 2, allocated_payment_value: 11.00}
+        - {order_id: new_no_pay, order_item_number: 1, allocated_payment_value: null}
+        - {order_id: order_only, order_item_number: 1, allocated_payment_value: 10.00}
+        - {order_id: late_item, order_item_number: 1, allocated_payment_value: 15.00}
+        - {order_id: late_item, order_item_number: 2, allocated_payment_value: 5.00}
+
+  - name: incremental_run_copes_with_a_source_that_never_reached_the_table
+    description: >
+      The high-water mark of a source is the newest load time of that source
+      stored in the table. If NO stored row has one, max() returns null. That
+      is a real state for payments: after "items landed, payments not yet"
+      every row of the table has a null _payments_ingested_at (step 2 of the
+      staged landing in docs/INCREMENTAL.md).
+
+      "loaded after null" is never true in SQL, so without the coalesce in
+      loaded_through the payments branch would select nothing, for ever, and
+      nothing would fail. Here the payment of `paid_later` is the only thing
+      that can select it (its order and item rows are at their marks, not
+      after them), and it must come back with its allocation. `unpaid` has
+      nothing new and must not.
+    model: fct_order_items
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select
+              'paid_later' as order_id,
+              'a-customer' as customer_key,
+              'a-product' as product_key,
+              'a-seller' as seller_key,
+              timestamp '2026-12-01 00:00:00' as _orders_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _items_ingested_at,
+              cast(null as timestamp) as _payments_ingested_at
+      - input: ref('stg_olist__order_items')
+        rows:
+          - {order_id: paid_later, order_item_number: 1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: unpaid, order_item_number: 1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('int_orders__delivery_metrics')
+        rows:
+          - {order_id: paid_later, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: unpaid, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('int_order_payments__aggregated_to_orders')
+        rows:
+          - {order_id: paid_later, total_payment_value: 10.00, _ingested_at: "2026-12-02 00:00:00"}
+      - input: ref('stg_olist__customers')
+        rows: []
+      - input: ref('dim_customer')
+        rows: []
+      - input: ref('dim_product')
+        rows: []
+      - input: ref('dim_seller')
+        rows: []
+    expect:
+      rows:
+        - {order_id: paid_later, order_item_number: 1, allocated_payment_value: 10.00}
+
+  - name: incremental_run_revisits_rows_on_the_unknown_member
+    description: >
+      A row stored with the unknown member's key ('-1') is looked up again on
+      every run, although nothing new arrived for its order.
+
+      How a row gets there: the fact was built when dim_seller did not have
+      the seller yet (the fact built alone, or a load that committed in the
+      middle of a build). The dimension catches up on the next build, but no
+      bronze row of that order is new, so the three load-time branches of the
+      filter would never select it again.
+
+      `this` says the table holds two orders, both fully loaded: `repaired`
+      with seller_key '-1', `fine` with a real key. dim_seller now has the
+      seller. Only `repaired` comes back, with the real key. The product and
+      customer keys come back as '-1' because those dimensions are empty in
+      this test; what a run stores is always what the dimensions say now.
+    model: fct_order_items
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select
+              'repaired' as order_id,
+              'a-customer' as customer_key,
+              'a-product' as product_key,
+              '-1' as seller_key,
+              timestamp '2026-12-01 00:00:00' as _orders_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _items_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _payments_ingested_at
+          union all
+          select
+              'fine' as order_id,
+              'a-customer' as customer_key,
+              'a-product' as product_key,
+              'a-seller' as seller_key,
+              timestamp '2026-12-01 00:00:00' as _orders_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _items_ingested_at,
+              timestamp '2026-12-01 00:00:00' as _payments_ingested_at
+      - input: ref('stg_olist__order_items')
+        rows:
+          - {order_id: repaired, order_item_number: 1, seller_id: s1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: fine, order_item_number: 1, seller_id: s1, item_price: 10.00, freight_value: 0.00, _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('int_orders__delivery_metrics')
+        rows:
+          - {order_id: repaired, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: fine, purchased_at: "2018-05-02 10:00:00", _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('int_order_payments__aggregated_to_orders')
+        rows:
+          - {order_id: repaired, total_payment_value: 10.00, _ingested_at: "2026-12-01 00:00:00"}
+          - {order_id: fine, total_payment_value: 10.00, _ingested_at: "2026-12-01 00:00:00"}
+      - input: ref('dim_seller')
+        rows:
+          - {seller_key: seller-s1, seller_id: s1, valid_from: "1900-01-01", valid_to: "9999-12-31"}
+      - input: ref('stg_olist__customers')
+        rows: []
+      - input: ref('dim_customer')
+        rows: []
+      - input: ref('dim_product')
+        rows: []
+    expect:
+      rows:
+        - {order_id: repaired, order_item_number: 1, seller_key: seller-s1}

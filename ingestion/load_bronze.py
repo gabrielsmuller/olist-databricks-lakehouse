@@ -3,6 +3,8 @@
     python ingestion/load_bronze.py --through 2018-05         # first load
     python ingestion/load_bronze.py --from 2018-06 --through 2018-06   # land one more month
     python ingestion/load_bronze.py --through 2018-05 --dry-run        # show the plan only
+    python ingestion/load_bronze.py --from 2018-06 --through 2018-06 --skip-dimensions --only orders
+                                                                       # one table of the month
 
 What it does, in order:
 
@@ -58,6 +60,10 @@ def parse_args() -> argparse.Namespace:
                         help="Load every month. Leaves nothing to land later; see docs/BRONZE.md.")
     parser.add_argument("--skip-dimensions", action="store_true",
                         help="Only load the month slices, not the full-load tables.")
+    parser.add_argument("--only", nargs="+", metavar="TABLE",
+                        choices=[t.table for t in SOURCE_TABLES],
+                        help="Load only these bronze tables (for example: --only orders). "
+                             "Leaves the others for a later run; see the note in main().")
     parser.add_argument("--dry-run", action="store_true",
                         help="Print what would be uploaded and loaded; connect to nothing.")
     args = parser.parse_args()
@@ -146,6 +152,29 @@ def main() -> int:
 
     through = None if args.all_months else args.through
     plan = build_files(args.zip, args.from_month, through, args.skip_dimensions)
+
+    # --only: keep part of the plan. It exists to land a month in stages, the
+    # way a real feed misbehaves: the orders file today, the payments file
+    # tomorrow. Phase 5b used it to prove that the incremental fact copes with
+    # a month that arrives in pieces (docs/INCREMENTAL.md). The files and
+    # their names are the same ones a complete run produces, so running the
+    # command again without --only loads what is missing and skips what is
+    # there. Until then bronze holds an incomplete month.
+    #
+    # In the order a complete run uses (orders first) that is the state an
+    # interrupted run leaves behind. `--only order_items` BEFORE the month's
+    # orders is a state no interrupted run can produce: items whose order is
+    # not in bronze. Nothing wrong gets stored (in `dbt build` the bronze
+    # relationships test fails and the fact is skipped; in a bare `dbt run`
+    # the missing purchase date is a null in a not-null column and Delta
+    # rejects the merge), but tests/bronze__order_months_are_complete.sql
+    # does not report it, because it starts from the months that have an
+    # orders file. Land the orders first.
+    if args.only:
+        plan = {table: files for table, files in plan.items() if table in args.only}
+        if not plan:
+            sys.exit(f"--only {' '.join(args.only)} leaves nothing to load "
+                     "(--skip-dimensions removes the full-load tables).")
 
     print(f"{'table':<36}{'files':>6}{'rows':>10}")
     for table, (_, files) in plan.items():

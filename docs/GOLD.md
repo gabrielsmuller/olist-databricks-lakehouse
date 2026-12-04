@@ -11,6 +11,13 @@ the data trustworthy; gold arranges it for analysis. It holds two things, both i
 The models are in [models/marts/](../models/marts/), their descriptions, contracts and
 tests in [models/marts/_marts__models.yml](../models/marts/_marts__models.yml).
 
+> **About the numbers on this page.** Unless a section says otherwise they were measured
+> with purchases through 2018-05 and change batch 1 landed, the state in which gold was
+> built and reviewed. Since then 2018-06 and change batch 2 have landed (Phase 5b), so
+> the same queries now return more: 98,309 fact rows and 86,617 orders. The fact table
+> is now loaded incrementally; how, and the proof that it equals a full rebuild, are in
+> [INCREMENTAL.md](INCREMENTAL.md).
+
 ## Run it
 
 ```powershell
@@ -21,8 +28,8 @@ tests in [models/marts/_marts__models.yml](../models/marts/_marts__models.yml).
 dbt build --select marts
 ```
 
-That builds the six tables and runs their 104 tests, in about a minute on the 2X-Small
-warehouse. It reads the silver views, so silver must exist (`dbt build` with no selector
+That builds the six tables and runs their 105 data tests and 8 unit tests, in about a
+minute on the 2X-Small warehouse. The fact is merged incrementally if its table exists. It reads the silver views, so silver must exist (`dbt build` with no selector
 builds everything in order).
 
 ## The concepts, briefly
@@ -147,9 +154,9 @@ Only the main columns are drawn; the YAML file lists them all.
 | `dim_date` | calendar day, 2016-01-01 to 2020-12-31 | 1,827 | generated in SQL |
 | `obt_orders` | order, every order | 80,450 | the `int_` models, `stg_olist__customers`, `dim_customer` |
 
-"Landed data" means the months loaded so far (purchases through 2018-05, change batch
-1). Each dimension except `dim_date` has one row more than its parent: the unknown
-member.
+"Landed data" means purchases through 2018-05 and change batch 1 (see the note at the
+top). Each dimension except `dim_date` has one row more than its parent: the unknown
+member. `fct_order_items` is an incremental model; the other five are rebuilt in full.
 
 ## Key design
 
@@ -305,8 +312,11 @@ item's product and seller and every order's customer record exist. A plain `dbt 
 runs those first and skips everything downstream of a failed test, so the marts are
 not rebuilt on broken data and the unknown member is never reached. It comes into play
 only when the marts are built without those tests (`dbt build --select marts`,
-`dbt run`), and in Phase 5b, when an incremental run can meet a fact row before its
-dimension row. It is a safety net for those runs. With type 2 dimensions a sale would
+`dbt run`), or when a load commits while a build is running, between the dimension
+and the fact. It is a safety net for those cases. Because the fact is incremental, a
+row stored with `'-1'` would stay that way; the fact therefore recomputes such rows on
+every run, and the next build repairs them
+([INCREMENTAL.md](INCREMENTAL.md#when-a-full-refresh-is-needed)). With type 2 dimensions a sale would
 also land there if its seller's versions left a gap on the purchase date, or if the
 purchase date were null; the range tests on the dimensions and the `not_null` test on
 `purchase_date` fail first.
@@ -415,9 +425,10 @@ mixed:
 The source carries no effective date (the changes are synthetic), so
 [seeds/change_batches.csv](../seeds/change_batches.csv) states one per batch:
 
-| batch_number | effective_date |
-|-------------:|----------------|
-| 1 | 2018-06-01 |
+| batch_number | effective_date | Applied when bronze held purchases through |
+|-------------:|----------------|--------------------------------------------|
+| 1 | 2018-06-01 | 2018-05 |
+| 2 | 2018-07-01 | 2018-06 |
 
 **The rule for choosing the date:** the first day of the month after the latest purchase
 month landed in bronze when the batch is applied. Batch 1 was applied with orders
@@ -426,10 +437,17 @@ into sales that are already in the fact table.
 
 **A back-dated change needs a full refresh of the fact.** If a batch is given a date
 earlier than sales that are already loaded, those sales should move to the new version.
-While the fact is rebuilt in full on every run (today) that happens by itself. Once the
-fact is incremental (Phase 5b) it does not: old fact rows are not reprocessed, they keep
-the key of the version that used to be valid, and nothing fails. After a back-dated
-batch, run `dbt build --full-refresh --select fct_order_items+`.
+A fact rebuilt in full on every run would do that by itself. The fact is incremental,
+so it does not: fact rows already stored are not reprocessed, they keep the key of the
+version that used to be valid, and no count or total changes. One test notices
+(`fct_order_items__keys_are_valid_on_purchase_date`). After a back-dated batch, run
+`dbt build --full-refresh --select fct_order_items+`.
+
+The same goes for **editing a date in the seed** once fact rows exist. A version's key
+is a hash of the id and `valid_from`, so a changed date gives the batch's versions new
+keys, and fact rows stored earlier point at keys that no longer exist. The
+`relationships` tests on `seller_key` and `product_key` fail; the fix is the same full
+refresh.
 
 Guards: the batch numbers in bronze and in the seed must be the same set
 ([tests/change_batches__match_bronze_batches.sql](../tests/change_batches__match_bronze_batches.sql);
@@ -544,10 +562,10 @@ For 285 of those 571 seller rows (80,686.01 BRL) the seller's state then differs
 its state today, so "sales by seller state" changed by that much; the largest move is
 68,801.74 BRL that was reported under SP and is now under PR, where the sellers were.
 
-**Only the "before" side exists in the warehouse so far**, because the change takes
-effect on 2018-06-01 and the months from 2018-06 on are held back. The "after" side was
-computed on the full CSVs with a local script, applying the same rule (purchase date
-on or after 2018-06-01 goes to the new version):
+**When this was written only the "before" side existed in the warehouse**, because the
+change takes effect on 2018-06-01 and the months from 2018-06 on were held back. The
+"after" side was computed on the full CSVs with a local script, applying the same rule
+(purchase date on or after 2018-06-01 goes to the new version):
 
 | | Before 2018-06-01 | From 2018-06-01 |
 |---|---:|---:|
@@ -557,8 +575,20 @@ on or after 2018-06-01 goes to the new version):
 
 The "before" column of the CSV computation equals the warehouse figures above to the
 cent. 9 of the 20 sellers and 2 of the 30 products have sales on both sides of the
-date; the others sold only before it or only after it. The warehouse will show the
-split once Phase 5b lands 2018-06.
+date; the others sold only before it or only after it.
+
+**Phase 5b landed 2018-06, and the warehouse now shows the split.** The demo query
+above returns two rows:
+
+| category_when_sold | category_today | first_sale | last_sale | items | sales_brl |
+|--------------------|----------------|------------|-----------|------:|----------:|
+| sports_leisure | home_appliances_2 | 2018-03-15 | 2018-05-01 | 5 | 234.95 |
+| home_appliances_2 | home_appliances_2 | 2018-06-06 | 2018-06-20 | 2 | 96.34 |
+
+Both figures for June are the ones predicted from the CSVs. Over all ids of batch 1,
+with June landed: 37 items (7,673.57 BRL) of the moved sellers and 5 items (502.33 BRL)
+of the re-categorised products are on the versions valid from 2018-06-01; the 571 and
+38 earlier items did not move. Two of the 37 were bought on 2018-06-01 itself.
 
 ### dbt snapshots, and why the dimensions are not built on them
 
@@ -612,16 +642,35 @@ Each target has its own snapshot tables, through the same schema macro as the mo
 (Resolved with `dbt ls --resource-type snapshot seed --output json --target <name>`.)
 
 To see a snapshot capture a change: run `dbt snapshot`, apply a change batch, run
-`dbt snapshot` again. That has not happened yet in dev (batch 1 came first); Phase 5b
-applies batch 2 and will show it.
+`dbt snapshot` again. Batch 1 came before the first snapshot run, so it was never
+observed. Batch 2 was applied between two runs (Phase 5b), and the snapshots recorded
+it: `snap_sellers` went from 3,095 rows to 3,115 and `snap_products` from 32,951 to
+32,981. Each of the 20 sellers and 30 products now has a closed row, whose
+`dbt_valid_to` is the load time of the new version, and an open one. For example:
+
+| seller_id | seller_city | dbt_valid_from | dbt_valid_to |
+|-----------|-------------|----------------|--------------|
+| `056b4ada...` | queimados | 2026-12-03 19:53:48 | 2026-12-04 15:25:11 |
+| `056b4ada...` | auriflama/sp | 2026-12-04 15:25:11 | null |
+
+Set that beside `dim_seller`, where the same seller's versions are valid until and from
+2018-07-01: the snapshot says when the warehouse learned of the move (2026), the
+dimension says when it took effect (2018). The agreement test passed on both snapshots,
+and the dimensions hold both batches while the snapshots hold only the second.
 
 ## Materialization and contracts
 
-All six models are **tables**. A mart is read many times and built once per run, so
-the work belongs at build time: as views, every dashboard query would re-run the casts,
-aggregations and window functions underneath. The cost is that a table is as fresh as
-the last build and is rewritten in full each time, which takes seconds at this size.
-The fact becomes incremental in Phase 5b.
+All six models are stored as tables. A mart is read many times and built once per run,
+so the work belongs at build time: as views, every dashboard query would re-run the
+casts, aggregations and window functions underneath. The cost is that a table is as
+fresh as the last build.
+
+Five of them are rewritten in full on each build, which takes seconds at this size.
+`fct_order_items` is **incremental**: each run recomputes only the orders that have new
+rows in bronze and merges them in. [INCREMENTAL.md](INCREMENTAL.md) covers the design,
+the proof and how a contract behaves on an incremental model. What follows describes
+the full-build case, which also applies to the fact's first build and to
+`--full-refresh`.
 
 All six have an **enforced contract**: the YAML lists every column with its type, and
 dbt refuses to build the table if the SQL returns something else. It was tried: with
@@ -655,7 +704,7 @@ Two limits of a contract, both met in this phase:
 
 ## Tests
 
-`dbt build --select marts` runs 104 tests on the six models:
+`dbt build --select marts` runs 105 data tests and 8 unit tests on the six models:
 
 | Kind | What it proves |
 |------|----------------|
@@ -672,6 +721,8 @@ Two limits of a contract, both met in this phase:
 | [tests/fct_order_items__keys_are_valid_on_purchase_date.sql](../tests/fct_order_items__keys_are_valid_on_purchase_date.sql) | The fact's keys point at the right id's version, valid on the purchase date. The one test that fails if the range join is replaced by `is_current` |
 | `sum_matches` on price, freight, payments, and item, payment and review counts | The totals survived, to the cent |
 | The singular allocation test | Allocated payments add up per order |
+| [tests/fct_order_items__agrees_with_obt_orders.sql](../tests/fct_order_items__agrees_with_obt_orders.sql) | The incremental fact has not drifted from the fully rebuilt `obt_orders`: per order, item count, value, allocated payment, status, purchase time and customer |
+| Eight **unit tests** on the fact ([_marts__unit_tests.yml](../models/marts/_marts__unit_tests.yml)) | The logic itself, on made-up rows: the allocation's rounding, the range-join boundaries on both dimensions, the incremental branch (each trigger alone, a null high-water mark, rows on the unknown member). See [INCREMENTAL.md](INCREMENTAL.md#unit-tests-and-data-tests) |
 | `sequential_values` on `dim_date` | The calendar has no gap |
 | `not_null` on every `dim_date` attribute, and the known-dates singular test | The calendar's values are filled and right, which the contract cannot check |
 | A warning-level check for unknown members in the fact | A missing dimension row gets noticed without failing the build |
@@ -874,99 +925,41 @@ Items bought in March 2018 were delivered in March (4,080), April (3,729), May (
 and June (7). The inner join on `delivered_date` leaves out items not delivered; a left
 join would keep them with a null delivery month.
 
-## What Phase 5b needs to know
+## After Phase 5b
 
-Phase 5 was split. **5a** (done) made sellers and products type 2 and added the
-snapshots. **5b** makes the fact incremental, lands a held-back month, applies change
-batch 2, and adds unit tests, source freshness and the docs site.
+Phase 5b made the fact incremental, landed 2018-06 and change batch 2, and added unit
+tests and the docs site. Everything about that is in [INCREMENTAL.md](INCREMENTAL.md),
+including what Phase 6 needs to know. The notes below are the ones about gold itself
+that stay true.
 
-1. **Incremental fact: three watermarks, not one.** A fact row is built from items,
-   orders and payments, and each bronze table is loaded by its own statement. In the
-   landed data no item row shares its `_ingested_at` with its order, and the payment row
-   is the latest of the three for all but 3 rows. The fact carries
-   `_items_ingested_at`, `_orders_ingested_at` and `_payments_ingested_at` so that each
-   source can be filtered against its own maximum, plus `_ingested_at` (the latest of
-   them) as "when this row last changed". A single filter on `_ingested_at` against
-   the items table would miss a payment that lands after its items.
-2. **The allocation works per order.** It uses window functions over all items of an
-   order, so an incremental run must reprocess **whole orders**: select the `order_id`s
-   touched by any new item, order or payment row, and rebuild all their items. The
-   unique key for the merge is `order_item_key`.
-3. **A contract needs a decision on schema changes.** With `contract: enforced`, an
-   incremental model must set `on_schema_change` (`append_new_columns` or `fail`).
-4. **Order of operations for the next load, and the date for batch 2.** Follow the rule
-   in [Effective dating](#effective-dating): land 2018-06 first, then apply change
-   batch 2 and add `2,2018-07-01` to `seeds/change_batches.csv`. Checked on the full
-   CSVs: with that date 10 of batch 2's 20 sellers and 4 of its 30 products have sales
-   on both sides (388 items before and 59 after for the sellers, 109 and 10 for the
-   products). `2018-08-01` also works (7 sellers, 2 products); `2018-09-01` shows
-   nothing, because only 20 orders exist after August. Batches 1 and 2 share no id, so
-   no seller or product gets three versions from them. Forgetting the seed row fails
-   the `relationships` test on the staging version models.
-5. **What landing 2018-06 does to batch 1.** Its versions become reachable: 37 items of
-   moved sellers and 5 of re-categorised products bought in June 2018 will point at
-   the versions valid from 2018-06-01 (from the CSVs: 123 and 10 once all months are
-   in). No already-loaded fact row changes its key, because no landed sale is dated on
-   or after 2018-06-01. The same holds for batch 2 if it is dated as in item 4.
-6. **A dimension version dated in the past is not picked up by any watermark.** The
-   incremental fact only reprocesses orders with new item, order or payment rows. If a
-   batch is given an effective date earlier than sales already in the fact, those rows
-   keep the previous version's key and no test on row counts or totals notices. The
-   test `fct_order_items__keys_are_valid_on_purchase_date` does notice (it reads the
-   stored fact), so the failure is loud; the fix is
-   `dbt build --full-refresh --select fct_order_items+`. A second incremental trigger
-   (orders whose seller or product gained a version since the last run) would remove
-   the need, at the price of more logic; the dating rule makes it unnecessary for the
-   planned batches.
-7. **The first incremental run needs no special cut-over**, provided the fact is built
-   once with `--full-refresh` when it becomes incremental: all `seller_key` and
-   `product_key` values already changed in 5a (hash of id and `valid_from`).
-8. **Dimensions stay full rebuilds.** They are small, and their keys are hashes of
-   (id, `valid_from`), so a rebuild gives every existing version the same key again as
-   long as its `valid_from` does not change. **Changing a date in the seed, earlier or
-   later, gives that batch's versions new keys.** With a full-rebuild fact that is
-   harmless. With an incremental fact, rows loaded earlier keep the old key, which no
-   longer exists in the dimension: they are orphans. The key-validity test of item 6
-   cannot see them, because it inner-joins the fact to the dimension and an orphan
-   drops out of the join; the `relationships` tests on `seller_key` and `product_key`
-   are what fails. The fix is the same full refresh of the fact. So the two cases have
-   different guards: a new version dated in the past (item 6: the key exists, the date
-   is wrong) is caught by the key-validity test; a moved seed date (the key is gone) by
-   `relationships`.
-9. **`dim_customer` changes with every load**: `order_count`, the purchase dates and
-   the address are recomputed from all landed orders. It stays a full rebuild, type 1.
-10. **`obt_orders` carries four watermarks** (orders, items, payments, reviews) for the
-    same reason as the fact, if it is ever made incremental. At 100k rows a full
-    rebuild is simpler.
-11. **Snapshots.** `dbt build` runs them in DAG order; `dbt snapshot` runs them alone.
-    Run them before applying batch 2 and again after, and the 20 sellers and 30 products
-    should each gain a closed row and an open one. That has not been observed yet: the
-    dev snapshots hold one version per id. A snapshot table is not rebuilt by
-    `--full-refresh` of the models; dropping it loses what it observed.
-12. **An item with a null purchase date** (an item whose order row is missing) matches
-    no version and gets the unknown seller and product. The `not_null` constraint and
-    test on `purchase_date` fail on it first. It cannot happen in a plain `dbt build`
-    (bronze `relationships` tests), but an incremental run that meets items before their
-    order could; decide whether such items wait for their order.
-13. **Unit tests** are a good fit for the range join and the allocation: a few made-up
-    rows for a seller with two versions and sales on the day before, the day of and the
-    day after the change. The boundary was checked by hand on the warehouse in 5a
-    (2018-05-31 gives the old version, 2018-06-01 the new one, an unknown id and a null
-    date give `'-1'`); a unit test would make that permanent.
-    **Carried over from the 5a review:** commit a test that protects the range-join
-    boundary on both the seller and the product side (the day before an effective date
-    gets the old version, the day itself the new one). No landed sale falls on an
-    effective date today, so swapping `>=`/`<` for `>`/`<=` in the fact's join would
-    pass every existing test.
-14. **ISO weeks.** `dim_date.iso_week_number` must be grouped with `iso_year_number`,
-    not `year_number`; `week_start_date` is the simpler choice.
-15. **`dim_date` ends on 2020-12-31.** The held-back months fit: in the full CSVs the
-    last purchase is 2018-10-17, the last delivery 2018-10-17 and the last promised date
-    2018-11-12 (checked locally, not on the warehouse). The `relationships` tests fail
-    if a date ever falls outside the calendar.
-16. **Linting models that use package macros** relies on
-    [sqlfluff_libs/dbt_utils.py](../sqlfluff_libs/dbt_utils.py), a stand-in for
-    `generate_surrogate_key`. A model that calls another `dbt_utils` macro in its SQL
-    needs a stand-in added there (macros used only in YAML tests do not). Jinja `for`
-    blocks inside a generic test's SQL confuse sqlfluff's indentation rule; put the loop
-    in a macro under `macros/` (see `all_columns_equal`).
+1. **The fact is incremental; everything else in gold is a full rebuild.** Build the
+   fact with its parents (`dbt build`, or `--select +fct_order_items`), never alone.
+2. **A back-dated change batch, or an edited date in the seed, needs
+   `dbt build --full-refresh --select fct_order_items+`.** Two different tests notice:
+   the key-validity test (the key exists, the date is wrong) and the `relationships`
+   tests (the key is gone). See [Effective dating](#effective-dating).
+3. **Dimension keys are stable across rebuilds**: hashes of (id, `valid_from`). That is
+   what lets a stored fact row keep pointing at the right version after the dimension
+   has been rebuilt many times.
+4. **`dim_customer` changes with every load**: `order_count`, the purchase dates and
+   the address are recomputed from all landed orders. Type 1, full rebuild. Its key is a
+   hash of the person's id and does not change.
+5. **Snapshots** run in DAG order inside `dbt build`. A snapshot table is not rebuilt
+   by `--full-refresh`; dropping it loses what it observed.
+6. **An item with a null purchase date** (an item whose order row is missing) cannot be
+   stored: `purchase_date` is `not_null`, and on an incremental run Delta rejects the
+   whole merge and leaves the table as it was. The loader loads orders before items, so
+   this needs a hand-made out-of-order load to happen. Once the order row lands, the
+   order is picked up like any other.
+7. **ISO weeks.** `dim_date.iso_week_number` must be grouped with `iso_year_number`,
+   not `year_number`; `week_start_date` is the simpler choice.
+8. **`dim_date` ends on 2020-12-31.** The held-back months fit: in the full CSVs the
+   last purchase is 2018-10-17, the last delivery 2018-10-17 and the last promised date
+   2018-11-12 (checked locally, not on the warehouse). The `relationships` tests fail
+   if a date ever falls outside the calendar.
+9. **Linting models that use package macros** relies on
+   [sqlfluff_libs/dbt_utils.py](../sqlfluff_libs/dbt_utils.py), a stand-in for
+   `generate_surrogate_key`. A model that calls another `dbt_utils` macro in its SQL
+   needs a stand-in added there (macros used only in YAML tests do not). Jinja `for`
+   blocks inside a generic test's SQL confuse sqlfluff's indentation rule; put the loop
+   in a macro under `macros/` (see `all_columns_equal`).

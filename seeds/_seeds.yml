@@ -29,9 +29,10 @@ seeds:
       THE RULE FOR CHOOSING A DATE. A batch is dated on the first day of the
       month after the latest purchase month landed in bronze when the batch
       is applied. Batch 1 was applied when orders through 2018-05 were
-      landed, so it takes effect on 2018-06-01. That way a change never
-      reaches back into sales that are already in the fact table, and an
-      incremental fact (Phase 5b) never has to re-key rows it has loaded.
+      landed, so it takes effect on 2018-06-01; batch 2 was applied after
+      2018-06 had landed, so 2018-07-01. That way a change never reaches
+      back into sales that are already in the fact table, and the
+      incremental fact never has to re-key rows it has loaded.
       A date earlier than landed sales is a BACK-DATED change: it is legal,
       but the fact then needs `dbt build --full-refresh`, because old fact
       rows would still point at the version that was valid before.
