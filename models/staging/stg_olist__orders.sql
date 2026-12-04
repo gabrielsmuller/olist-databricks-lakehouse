@@ -44,7 +44,7 @@ renamed as (
         -- always midnight in the source, so it is a date, not a moment
         cast(order_estimated_delivery_date as date) as estimated_delivery_date,
 
-        -- load metadata: _ingested_at drives the incremental model (Phase 5);
+        -- load metadata: _ingested_at drives the incremental model (Phase 5b);
         -- _source_file names the monthly slice this order was landed in
         _ingested_at,
         _source_file

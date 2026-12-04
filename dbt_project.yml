@@ -60,7 +60,7 @@ models:
       #                ephemeral model cannot be queried to debug it or to
       #                reconcile its numbers, and it is no cheaper than a
       #                view: the query still runs inside every consumer.
-      #   incremental  Phase 5; only worth its complexity on the big fact.
+      #   incremental  Phase 5b; only worth its complexity on the big fact.
       +materialized: view
       +schema: silver
     marts:
@@ -77,7 +77,7 @@ models:
       #
       # The cost is that a table is only as fresh as the last `dbt build`,
       # and each build rewrites it in full. At 90k rows that takes seconds.
-      # Phase 5 turns the fact into an incremental model, which adds only the
+      # Phase 5b turns the fact into an incremental model, which adds only the
       # new rows; that is worth its complexity on the one table that grows.
       +materialized: table
       +schema: gold

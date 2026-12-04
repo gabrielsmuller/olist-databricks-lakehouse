@@ -16,9 +16,11 @@ The changed rows are complete rows (every column), uploaded as a new file and
 appended to bronze.sellers / bronze.products with COPY INTO. Bronze is
 append-only, so afterwards those ids have two rows: the original and the
 newer one, told apart by _ingested_at and _source_file. Picking the latest row
-per id is the staging layer's job (Phase 3). The snapshot (Phase 5) records
-a change only if it lands between two snapshot runs: snapshot, apply a batch,
-snapshot again.
+per id is the staging layer's job (Phase 3). The type 2 dimensions read every
+row and need a business date for each batch: after applying a batch, add its
+row to seeds/change_batches.csv (a dbt test fails until you do). The dbt
+snapshots record a change only if it lands between two snapshot runs:
+snapshot, apply a batch, snapshot again.
 
 The data is SYNTHETIC from this point on: these changes never happened at
 Olist. docs/BRONZE.md says so too.

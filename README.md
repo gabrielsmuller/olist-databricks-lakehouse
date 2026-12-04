@@ -39,7 +39,8 @@ adding `_ingested_at` and `_source_file` to every row. Orders and the tables tha
 off them arrive one purchase month at a time, and the last months are held back on
 purpose, so that later phases have new data to land.
 [ingestion/simulate_changes.py](ingestion/simulate_changes.py) appends synthetic changes
-to sellers and products, which gives the history-tracking snapshot something to record.
+to sellers and products, which gives the type 2 dimensions and the snapshots history
+to record.
 The tables are declared to dbt as sources in
 [models/staging/_bronze__sources.yml](models/staging/_bronze__sources.yml), with tests
 and freshness checks. Design, row counts and what the raw data really looks like are in
@@ -56,9 +57,12 @@ and has tests that prove it. The model list, the rules and the reasons are in
 The gold layer ([models/marts/](models/marts/)) is what gets queried: a star schema with
 `fct_order_items` (one row per item sold) and the dimensions `dim_customer`,
 `dim_product`, `dim_seller` and `dim_date`, plus `obt_orders`, one wide row per order
-for dashboards. Tests reconcile it with silver to the cent, and contracts fix the
-column types. The diagram, the key design, the payment allocation rule and example
-queries are in [docs/GOLD.md](docs/GOLD.md).
+for dashboards. Sellers and products keep history (type 2 dimensions): a seller who
+moved has one row per address, and each sale points at the version valid on its
+purchase date. Tests reconcile gold with silver to the cent, and contracts fix the
+column types. The diagram, the key design, the payment allocation rule, how history,
+effective dates and dbt snapshots work, and example queries are in
+[docs/GOLD.md](docs/GOLD.md).
 
 ## Where things get built
 

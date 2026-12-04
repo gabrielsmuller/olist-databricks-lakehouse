@@ -253,7 +253,7 @@ joined as (
         -- dataset): nothing was recorded, which is not the same as 0 paid.
         cast(item_shares.allocated_payment_value as decimal(10, 2)) as allocated_payment_value,
 
-        -- WATERMARKS for the incremental load (Phase 5). A row here is built
+        -- WATERMARKS for the incremental load (Phase 5b). A row here is built
         -- from three bronze tables, and each is loaded by its own statement
         -- at its own time, so there is one load time per table. An
         -- incremental run must compare each table's new rows with that

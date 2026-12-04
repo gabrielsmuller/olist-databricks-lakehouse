@@ -24,8 +24,13 @@
     test, so the marts are not rebuilt on broken data and no row reaches the
     unknown member. The unknown member only comes into play when the marts
     are built WITHOUT those tests: `dbt build --select marts`, `dbt run`, or
-    an incremental run in Phase 5 that sees a fact row before its dimension
+    an incremental run in Phase 5b that sees a fact row before its dimension
     row. It is a safety net for those runs, not the first line of defence.
+
+    In the type 2 dimensions (dim_seller, dim_product) the unknown member is
+    one more "version": valid from scd2_first_valid_from() to
+    scd2_open_valid_to() and current, so it passes the same range tests as
+    every real seller and product.
 #}
 {% macro unknown_key() -%}
     '-1'

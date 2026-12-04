@@ -120,9 +120,13 @@ same thing:
 
 **Sellers and products: where the history is.** Bronze is append-only, so after a change
 batch an id has several rows there. `stg_olist__sellers` and `stg_olist__products` expose
-one row per id, the version that arrived last. The older versions are not copied into
-silver; they stay in bronze (`source('bronze', 'sellers')`), which remains the complete
-history. This is what the Phase 5 snapshot needs: a dbt snapshot compares "the current
+one row per id, the version that arrived last. Since Phase 5a every version is exposed
+too, cleaned by the same rules, in `stg_olist__seller_versions` and
+`stg_olist__product_versions` (one row per bronze row); the current-version models
+select from them. `int_sellers__versioned` and `int_products__versioned` then give each
+version the dates it was valid between, which is what the type 2 dimensions in gold are
+built on ([GOLD.md](GOLD.md#history-type-2-dimensions)). The current-version models are
+what the dbt snapshots read: a snapshot compares "the current
 row per id now" with "the current row per id at my last run", so it must read a model
 with one row per id. Both models carry `_ingested_at` (it changes when a new version
 arrives, so it works as an "updated at" column) and `_source_file` (it tells a change
@@ -347,6 +351,10 @@ Of the 80,450 orders, 77,869 are `delivered` (`is_delivered`), 77,867 have measu
      the bronze history instead of from a snapshot; or give each change batch a
      simulated business-effective date inside the sales period and use that as the
      validity date.
+   - **Resolved in Phase 5a, with both:** the versions are derived from bronze, and a
+     seed gives each change batch an effective date. Gold now reports each sale with
+     the attributes valid on its purchase date. See
+     [GOLD.md](GOLD.md#history-type-2-dimensions).
 9. **For the incremental fact (Phase 5).** Every staging model carries `_ingested_at`,
    and the order-grain aggregates carry the latest `_ingested_at` of their rows. The
    four order tables are loaded by separate statements with different times, so the

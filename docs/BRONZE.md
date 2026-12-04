@@ -233,6 +233,13 @@ history is: run the snapshot, apply `--batch 2`, run the snapshot again. Batch 1
 purpose here was to prove the mechanism and to give staging a real duplicate to
 resolve.
 
+Since Phase 5a the snapshot is no longer the only reader of this history. Because
+bronze keeps both rows, the type 2 dimensions are derived from bronze directly, so
+batch 1's "before" values are in gold even though no snapshot ever saw them. Bronze
+records when a row arrived, not when the change took effect; that date comes from
+`seeds/change_batches.csv`, which needs a new row whenever a batch is applied (a test
+fails otherwise). See [GOLD.md](GOLD.md#history-type-2-dimensions).
+
 Batches are deterministic (batch 1 always changes the same 20 sellers and 30 products)
 and cumulative (batch 2 starts from the state batch 1 left), so they must be applied in
 order: the script refuses batch N if batch N-1 is not in bronze. Batch 1 has been
