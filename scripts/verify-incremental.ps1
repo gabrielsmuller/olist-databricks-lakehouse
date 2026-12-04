@@ -17,8 +17,10 @@
 #      column of every row (macros/assert_same_rows.sql).
 #   3. Drops the throwaway schemas (macros/drop_ci_schemas.sql).
 #
-# Exit code 0 means equal. Anything else means the tables differ or a step
-# failed; the output says which.
+# Exit code 0 means equal. Exit code 1 means the tables differ, a step
+# failed, or the script refused its arguments; the output says which. The
+# script ends with an explicit `exit`, so $LASTEXITCODE is right however it
+# is called (typed at a prompt, from another script, or by a scheduler).
 #
 # Why not simply run `dbt build --full-refresh` on dev and compare before and
 # after? Because that replaces the table under test. Every later incremental
@@ -42,6 +44,22 @@ $repo = Split-Path $PSScriptRoot -Parent
 $dbt = Join-Path $repo '.venv\Scripts\dbt.exe'
 if (-not (Test-Path $dbt)) { $dbt = 'dbt' }
 
+# GUARD, before anything is run. The prefix decides which schemas this
+# script REPLACES: the ci target builds into <Prefix>_silver and
+# <Prefix>_gold. With -Prefix dev that would be dev_silver and dev_gold: the
+# rebuild would overwrite the very table under test, and the comparison
+# would then be the table against itself, which is always "equal". So the
+# prefix must start with "verify" (which also rules out dev, prod and an
+# empty one), and the throwaway fact must not be the table being checked.
+if ($Prefix -cnotmatch '^verify[a-z0-9_]*$') {
+    Write-Host "Refused: -Prefix '$Prefix'. The throwaway schemas are replaced and then dropped, so the prefix must start with 'verify' (lower-case letters, digits and _ only)."
+    exit 1
+}
+if ("${Prefix}_gold" -eq $IncrementalSchema) {
+    Write-Host "Refused: the throwaway build would go to ${Prefix}_gold, which is the schema under test. The table would be compared with itself."
+    exit 1
+}
+
 # The ci target reads its schema prefix from this variable (profiles.yml).
 $env:DBT_CI_SCHEMA = $Prefix
 
@@ -50,6 +68,7 @@ function Invoke-Dbt {
     if ($LASTEXITCODE -ne 0) { throw "dbt $($args -join ' ') failed with exit code $LASTEXITCODE." }
 }
 
+$failure = $null
 try {
     # --full-refresh on both commands is what makes this a rebuild from
     # scratch for certain. The throwaway schemas are normally empty, and then
@@ -68,8 +87,20 @@ try {
     $compare = "{a: $IncrementalSchema.fct_order_items, b: ${Prefix}_gold.fct_order_items, key: order_item_key}"
     Invoke-Dbt run-operation assert_same_rows --target ci --args $compare
 }
-finally {
-    if (-not $Keep) {
-        & $dbt run-operation drop_ci_schemas --target ci --profiles-dir $repo --project-dir $repo
-    }
+catch {
+    # Remember the failure and carry on to the cleanup. Letting the error
+    # travel on would leave the exit code to whatever ran last, and that is
+    # the cleanup below, which succeeds.
+    $failure = "$_"
 }
+
+if (-not $Keep) {
+    try { Invoke-Dbt run-operation drop_ci_schemas --target ci }
+    catch { if (-not $failure) { $failure = "Cleanup failed: $_" } }
+}
+
+if ($failure) {
+    Write-Host "FAILED: $failure"
+    exit 1
+}
+exit 0

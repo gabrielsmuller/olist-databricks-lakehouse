@@ -14,6 +14,10 @@
 
     How it compares:
 
+      * THE COLUMNS first: both tables must have the same column names with
+        the same types. A column that exists on one side only is a
+        difference even if every row agrees on the rest, and the checksum
+        below could not see it.
       * ROW COUNT of each table.
       * A CHECKSUM PER ROW: every column of the row is packed into one JSON
         text and hashed (sha2). The JSON carries the column names, so a null
@@ -24,8 +28,11 @@
         key into one of four groups: only in a, only in b, in both with the
         same checksum, in both with a different checksum.
 
-    It fails (non-zero exit code) unless the counts are equal and the three
-    "bad" groups are empty. Up to ten offending keys are printed.
+    It fails (non-zero exit code) unless the columns match, the counts are
+    equal and the three "bad" groups are empty. Up to ten offending keys are
+    printed. It also fails when both tables are EMPTY: zero rows against
+    zero rows compares nothing, and reporting that as "equal" would let a
+    broken build pass as a proof.
 
     Arguments
       a, b   the two tables, as "schema.table" in the target's catalog
@@ -40,12 +47,40 @@
         database=target.database, schema=b.split('.')[0], identifier=b.split('.')[1]
     ) %}
 
-    {# Compare on the columns of a. If b lacks one, the query fails, which is
-       the right answer to "are they the same table". #}
-    {% set columns = adapter.get_columns_in_relation(relation_a) | map(attribute='name') | list %}
-    {% if columns | length == 0 %}
+    {# The column lists, read from the warehouse's catalog. A table that
+       does not exist comes back with no columns. #}
+    {% set columns_a = adapter.get_columns_in_relation(relation_a) %}
+    {% set columns_b = adapter.get_columns_in_relation(relation_b) %}
+    {% if columns_a | length == 0 %}
         {{ exceptions.raise_compiler_error(a ~ " does not exist or has no columns.") }}
     {% endif %}
+    {% if columns_b | length == 0 %}
+        {{ exceptions.raise_compiler_error(b ~ " does not exist or has no columns.") }}
+    {% endif %}
+
+    {# "name type" of every column, lower-cased, so the two lists can be
+       compared as sets: the ORDER of the columns is not a difference (the
+       checksum below names every column), a missing column or another type
+       is. #}
+    {% set described_a = [] %}
+    {% for column in columns_a %}
+        {% do described_a.append(column.name | lower ~ ' ' ~ column.data_type | lower) %}
+    {% endfor %}
+    {% set described_b = [] %}
+    {% for column in columns_b %}
+        {% do described_b.append(column.name | lower ~ ' ' ~ column.data_type | lower) %}
+    {% endfor %}
+    {% set only_a = described_a | reject('in', described_b) | list %}
+    {% set only_b = described_b | reject('in', described_a) | list %}
+    {% if only_a | length > 0 or only_b | length > 0 %}
+        {{ exceptions.raise_compiler_error(
+            "NOT EQUAL: the columns differ. Only in " ~ a ~ ": [" ~ only_a | join(', ')
+            ~ "]. Only in " ~ b ~ ": [" ~ only_b | join(', ') ~ "]."
+        ) }}
+    {% endif %}
+
+    {# The same list, in a's order, is used for both checksums. #}
+    {% set columns = columns_a | map(attribute='name') | list %}
 
     {% set hashed %}
         with hashed_a as (
@@ -105,6 +140,12 @@
             {{ log("  " ~ row['verdict'] ~ ": " ~ row['row_key'], info=true) }}
         {% endfor %}
         {{ exceptions.raise_compiler_error("NOT EQUAL: " ~ a ~ " and " ~ b ~ " differ.") }}
+    {% endif %}
+
+    {% if summary['rows_a'] == 0 %}
+        {{ exceptions.raise_compiler_error(
+            "NOTHING COMPARED: " ~ a ~ " and " ~ b ~ " are both empty."
+        ) }}
     {% endif %}
 
     {{ log("EQUAL: the two tables hold the same " ~ summary['rows_a'] ~ " rows.", info=true) }}
