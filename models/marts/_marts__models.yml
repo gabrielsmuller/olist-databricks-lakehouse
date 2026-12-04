@@ -444,6 +444,15 @@ models:
       # A WARNING, not a failure: a fact row that points at the unknown
       # member is still counted correctly, but somebody should look at why
       # its customer, product or seller is missing from the dimension.
+      #
+      # This is the test that notices a missing dimension row. The
+      # relationships tests on the three keys cannot fail while the fact is
+      # rebuilt in full, because each key is either read from the dimension
+      # or is the unknown member's; they start to matter in Phase 5, when
+      # the fact keeps rows from earlier runs.
+      #
+      # '-1' is the value of macros/unknown_key.sql, repeated here because
+      # this expression is plain text. Change both together.
       - dbt_utils.expression_is_true:
           name: fct_order_items_has_no_unknown_members
           arguments:

@@ -239,7 +239,8 @@ caught it.
 
 `item_total_value` in the fact and `total_order_value` in `obt_orders`: item prices plus
 freight. `total_payment_value` is what the payment records say, and it is not the same
-thing: the two differ on 468 landed orders (instalment interest, vouchers, rounding).
+thing: of the 79,779 landed orders that have both, the two differ on 468, and by more
+than a cent on 259 (instalment interest, vouchers, rounding).
 Use the payment columns for questions about payment methods.
 
 Neither table filters by status. Items of canceled and unavailable orders are in the
@@ -291,7 +292,8 @@ test skips nulls, so it checks every date that is present.
   - Customers: no state changes; 150 people get the lookup's spelling of their city.
     216 people have a prefix that is not in the lookup.
 - **A person's address is the one on their most recent order** (`dim_customer`). Each
-  order's own destination is on `obt_orders`. They differ for 29 landed orders. Use
+  order's own destination is on `obt_orders`. For 209 landed orders the order's zip
+prefix is not the person's latest one, and for 29 the state differs. Use
   `obt_orders.customer_state` for "sales by destination", `dim_customer` for "where do
   customers live".
 - Positions (`latitude`, `longitude`) are medians per prefix and rough where a prefix
