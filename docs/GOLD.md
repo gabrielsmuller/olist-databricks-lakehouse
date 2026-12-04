@@ -28,7 +28,7 @@ tests in [models/marts/_marts__models.yml](../models/marts/_marts__models.yml).
 dbt build --select marts
 ```
 
-That builds the six tables and runs their 105 data tests and 6 unit tests, in about a
+That builds the six tables and runs their 105 data tests and 8 unit tests, in about a
 minute on the 2X-Small warehouse. The fact is merged incrementally if its table exists. It reads the silver views, so silver must exist (`dbt build` with no selector
 builds everything in order).
 
@@ -702,7 +702,7 @@ Two limits of a contract, both met in this phase:
 
 ## Tests
 
-`dbt build --select marts` runs 105 data tests and 6 unit tests on the six models:
+`dbt build --select marts` runs 105 data tests and 8 unit tests on the six models:
 
 | Kind | What it proves |
 |------|----------------|
@@ -720,7 +720,7 @@ Two limits of a contract, both met in this phase:
 | `sum_matches` on price, freight, payments, and item, payment and review counts | The totals survived, to the cent |
 | The singular allocation test | Allocated payments add up per order |
 | [tests/fct_order_items__agrees_with_obt_orders.sql](../tests/fct_order_items__agrees_with_obt_orders.sql) | The incremental fact has not drifted from the fully rebuilt `obt_orders`: per order, item count, value, allocated payment, status, purchase time and customer |
-| Six **unit tests** on the fact ([_marts__unit_tests.yml](../models/marts/_marts__unit_tests.yml)) | The logic itself, on made-up rows: the allocation's rounding, the range-join boundaries on both dimensions, the incremental branch. See [INCREMENTAL.md](INCREMENTAL.md#unit-tests-and-data-tests) |
+| Eight **unit tests** on the fact ([_marts__unit_tests.yml](../models/marts/_marts__unit_tests.yml)) | The logic itself, on made-up rows: the allocation's rounding, the range-join boundaries on both dimensions, the incremental branch (each trigger alone, a null high-water mark, rows on the unknown member). See [INCREMENTAL.md](INCREMENTAL.md#unit-tests-and-data-tests) |
 | `sequential_values` on `dim_date` | The calendar has no gap |
 | `not_null` on every `dim_date` attribute, and the known-dates singular test | The calendar's values are filled and right, which the contract cannot check |
 | A warning-level check for unknown members in the fact | A missing dimension row gets noticed without failing the build |

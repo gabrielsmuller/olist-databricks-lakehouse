@@ -129,7 +129,15 @@ is the usual remedy when the timestamp is written by the source application and 
 can arrive with an old timestamp. Here `_ingested_at` is written by the warehouse, one
 value per `COPY INTO`, and a table's loads run one after another, so within one table
 no row can appear later carrying an earlier time. That is the one assumption: two loads
-of the **same** bronze table never run at the same moment. The loader guarantees it.
+of the **same** bronze table never run at the same moment.
+
+It holds as long as **one loader process runs at a time**: a process loads a table's
+files one statement after another. Nothing enforces it. There is no lock, and two
+loader processes started together could each run a `COPY INTO` on the same table. The
+one that started first and committed last would surface rows carrying a time older
+than a mark the fact already holds, and those rows would be skipped with no test
+noticing until `scripts/verify-incremental.ps1` is run. A scheduler must therefore
+never start a load while another is running (Phase 6: one job, no concurrent runs).
 
 Two details in the SQL:
 
@@ -235,6 +243,7 @@ with an enforced contract, a primary key and a `not_null` column.
 | A column is added to the model, `on_schema_change: fail` | The run stops before writing: "The source and target schemas on this incremental model are out of sync", listing the column |
 | A column is added, `on_schema_change: append_new_columns` | The column is added to the table. Rows written before have **null** in it; only rows of this run are filled |
 | A column's type changes in the SQL, `fail` | Stopped the same way ("New column types: amount bigint"). Nothing is written |
+| A column is removed from the model (SQL and YAML), `fail` | Stopped the same way ("Target columns not in source: note (string)"). The table keeps the column and gets no new version |
 | A null arrives in a `not_null` column on an incremental run | The merge fails with `DELTA_NOT_NULL_CONSTRAINT_VIOLATED`. The table is untouched: same rows, same constraints, no new version in its history |
 | Constraints after incremental runs | Unchanged. The table is not re-created, so the primary key, foreign keys and `not_null` set by the first build stay |
 | `--full-refresh` | `create or replace table ... as select`, then the constraints are applied again. Delta history is kept (the table's earlier versions can still be queried). Same sequence as a `table` model |
@@ -264,16 +273,44 @@ dbt build --full-refresh --select fct_order_items+
 | A change batch was dated on or before sales already in the fact (back-dated) | `fct_order_items__keys_are_valid_on_purchase_date` fails |
 | An effective date in `seeds/change_batches.csv` was edited after fact rows exist | The `relationships` tests on `seller_key` / `product_key` fail (stored keys no longer exist) |
 | A bronze table was dropped and reloaded | `fct_order_items__agrees_with_obt_orders`, or the row-count and total tests |
-| Fact rows hold the unknown member's key because the fact was once built before its dimensions | `fct_order_items_has_no_unknown_members` warns |
+| A sale was stored on an outdated seller or product version, because the fact was built before its dimensions had the new version | `fct_order_items__keys_are_valid_on_purchase_date` fails |
 | The model is deployed to a target where the table already exists as a plain table | Nothing fails, but do it once so the table is created by the incremental materialization |
 
 `--full-refresh` applies to every incremental model and every seed selected, so select
 the fact explicitly. It does **not** rebuild snapshots: nothing does, by design.
 
 **Always build the fact together with what it reads.** `dbt build`, or
-`--select +fct_order_items`. The dimensions must have seen the new data first: a run of
-the fact alone could store the unknown member's key on new rows, and since no later run
-revisits an order without new bronze rows, they would stay that way.
+`--select +fct_order_items`. The dimensions are tables and the fact reads whatever they
+hold when it runs, so they must have seen the new data first. Built alone, the fact can
+store two kinds of wrong key, and they are not equally serious:
+
+- **The unknown member's key (`'-1'`)**, for a customer, product or seller the
+  dimension does not have yet. This one **repairs itself**: besides the three load-time
+  lists, `changed_orders` has a fourth branch that re-selects every order holding `'-1'`
+  in any key, so the next run looks the dimensions up again. Without it the row would
+  keep `'-1'` for good, because no bronze row of that order is new. Until the next run
+  `fct_order_items_has_no_unknown_members` warns. An order whose customer, product or
+  seller is really missing is recomputed on every run and stays on `'-1'`, which is also
+  what a rebuild stores. The branch costs one read of three columns of the fact per run
+  and returns nothing today.
+- **A real but outdated version key**, for a sale made after a seller moved or a
+  product was re-categorised, when the dimension does not have the new version yet. The
+  row looks complete, nothing re-selects it, and only
+  `fct_order_items__keys_are_valid_on_purchase_date` notices. The cure is a full
+  refresh.
+
+Building with parents does not close every door on the first kind. The fact reads
+bronze through views and the dimensions as tables, so **a load that commits while a
+build is running**, after `dim_customer` was built and before the fact runs, shows the
+fact orders whose customer the dimension has not seen. Only `customer_key` is exposed
+(`dim_customer` is derived from the landed orders; sellers and products are loaded in
+full). The fourth branch repairs those rows on the next build as well. Even so, do not
+load during a build: until that next build the drift test against `obt_orders` can
+fail and the unknown-member test warns.
+
+The repair is covered by a unit test
+(`incremental_run_revisits_rows_on_the_unknown_member`), not by the staged landing: no
+row has ever been on the unknown member in `dev`.
 
 ## The proof
 
@@ -296,7 +333,13 @@ it reads the same bronze. Then
 - a full outer join on `order_item_key`, sorting every key into "same", "different",
   "only in the incremental table" or "only in the rebuild".
 
-It exits non-zero unless every row is "same", and finally drops the throwaway schemas.
+It drops the throwaway schemas and then exits with code 1 unless every row is "same"
+(the script catches a failure, cleans up, and ends with an explicit `exit`, so the code
+is the same whether it is typed at a prompt or called by another script). The macro
+also refuses two tables whose columns differ, and two empty tables. The script refuses
+a schema prefix that does not start with `verify`: with `-Prefix dev` the "throwaway"
+build would replace the dev fact and compare it with itself.
+
 It does not touch the table under test, which matters: a check that ran
 `--full-refresh` on dev would replace the incremental table with a fresh one, and every
 later step would start from a rebuild instead of from accumulated runs.
@@ -315,8 +358,14 @@ arrives when it misbehaves, with a dbt run after each:
 | 4. Change batch 2, effective 2018-07-01 | + 20 seller and 30 product versions | 0 inserted, 0 updated | 98,309 | Yes |
 
 "Equal to a rebuild" in this table means: equal to the fact built from scratch in the
-empty verify schemas. A literal `dbt run --full-refresh` of the dev table was done once,
-at step 0; after that the dev table was only ever merged into. The script's output was
+empty verify schemas. The dev table itself was last created at step 0 (version 133 in
+its Delta history, `describe history`). It was not the only time the table was created
+that day: versions 0 to 133 hold 14 `create or replace`, the builds made before the
+proof began, while the model was still a plain table and while it was being converted.
+One of them (version 67) wrote 91,842 rows, a count no state described here has, and
+was replaced a minute later. From version 133 on the history holds only merges, so
+every step of the proof ran against a table that had only been added to. The script's
+output was
 the same at steps 2 to 4, and again after the last build of the phase:
 
 ```text
@@ -351,6 +400,15 @@ singular tests added afterwards, ran 404 nodes: 26 models, 1 seed, 2 snapshots, 
 data tests and 7 unit tests passed (403), and the exposure is the one node with nothing
 to run. The fact merged 0 rows in it, as it should with nothing new.
 
+**After the review of the pull request** the filter gained its fourth branch (rows on
+the unknown member) and two unit tests were added. The build was run again on the same
+data: 406 nodes, 405 passed (367 data tests, 9 unit tests), the fact merged 0 rows
+(version 151 of the table), and the verify script reported the same 98,309 equal rows.
+The script's own guards were exercised too: `-Prefix dev` and four other bad argument
+sets are refused before anything runs, a comparison that fails (pointed at a schema
+with no fact) ends in exit code 1 with the throwaway schemas dropped, and the macro
+rejects tables with different columns, two empty tables and a missing table.
+
 ### What the landing did to the dimensions
 
 Landing June made the versions created by change batch 1 (effective 2018-06-01)
@@ -369,8 +427,10 @@ why the product side of the boundary is pinned by a unit test.
 **Batch 2** was applied after June had landed, so by the rule it takes effect on
 2018-07-01 (`seeds/change_batches.csv`). The latest purchase in the fact is 2018-06-30,
 so no stored row needed a new key: the merge touched nothing, and all 388 items of the
-20 sellers and 109 items of the 30 products sold so far stay on the earlier version. On
-the CSVs, 59 and 10 items will move to the new versions as July and later months land.
+20 sellers and 109 items of the 30 products sold so far stay on the earlier version.
+Counted in the source CSVs for the same ids (which also gives the 388 and 109), 59
+seller items and 10 product items were bought from July on: those will be the first
+rows on the batch-2 versions when the held-back months land.
 
 **The snapshots saw a change for the first time.** They had run before batch 2 (inside
 the build of step 3) and ran again after it. `snap_sellers` went from 3,095 rows to
@@ -391,7 +451,7 @@ On the 2X-Small warehouse, model run time as dbt reports it:
 | Incremental, a month of items | 7,078 inserted | 14.4 s |
 | Incremental, a month of payments | 7,078 updated | 17.3 s |
 
-A full `dbt build` (404 nodes) takes about three and a half minutes either way; most of
+A full `dbt build` (406 nodes) takes about three and a half minutes either way; most of
 that is the 367 data tests, not the fact.
 
 Read these honestly: at 100,000 rows the incremental run saves about eight seconds, and
@@ -427,7 +487,7 @@ returns the rows breaking a rule. Phase 5b adds **unit tests**.
 
 A unit test names a model, gives made-up rows for each model it reads (`given`), and
 states the rows it must return (`expect`). Only the columns that matter are written;
-dbt fills the others with null. The seven tests are in
+dbt fills the others with null. The nine tests are in
 [models/marts/_marts__unit_tests.yml](../models/marts/_marts__unit_tests.yml) and
 [models/intermediate/_int__unit_tests.yml](../models/intermediate/_int__unit_tests.yml):
 
@@ -438,12 +498,26 @@ dbt fills the others with null. The seven tests are in
 | `allocation_is_null_when_the_order_has_no_payment` | Null, not 0 |
 | `seller_version_is_the_one_valid_on_the_purchase_date` | Three versions; a sale at 23:59:59 the day before a change, at midnight on the day, on the second change; an unknown seller |
 | `product_version_is_the_one_valid_on_the_purchase_date` | The same on the product side, where no real sale falls on an effective date |
-| `incremental_run_recomputes_every_order_with_a_new_row` | The incremental branch: a settled order is left alone, a late payment brings back both items of its order |
+| `incremental_run_recomputes_every_order_with_a_new_row` | The incremental branch: a settled order is left alone; a late payment, a late item and a new order row each bring back the whole order, and each is the only new row of its order |
+| `incremental_run_copes_with_a_source_that_never_reached_the_table` | A null high-water mark (no stored row has a payment yet): the payment that arrives must still be picked up |
+| `incremental_run_revisits_rows_on_the_unknown_member` | A stored row with key `'-1'` is recomputed although nothing new arrived for it |
 | `delivery_measures_follow_the_rules` | Early, on the promised day at 23:59, late, canceled with a delivery date, delivered without one, still in transit |
 
-They were checked the hard way: with the product join changed to `>` and `<=`, and the
-payments branch of the incremental filter disabled, exactly the two tests concerned
-failed and the other five passed.
+They were checked the hard way, by breaking the model on purpose and running them:
+
+| Change made to the model | Tests that failed |
+|--------------------------|-------------------|
+| Product join changed to `>` and `<=` | `product_version_is_the_one_valid_on_the_purchase_date` |
+| Orders branch of the filter disabled | `incremental_run_recomputes_...` (`order_only` missing) |
+| Items branch disabled | `incremental_run_recomputes_...` (`late_item` missing) |
+| Payments branch disabled | `incremental_run_recomputes_...` (`late_payment` missing) and the null-mark test |
+| `coalesce` removed from the payments mark | `incremental_run_copes_with_a_source_that_never_reached_the_table` |
+| Unknown-member branch disabled | `incremental_run_revisits_rows_on_the_unknown_member` |
+
+In every case all the other tests passed. This matters most for the items branch: in
+the staged landing it was never the only thing selecting an order (after step 1 merged
+nothing, the orders mark had not moved, so at step 2 the orders branch selected the
+June orders too). The unit test is the only place where it acts alone.
 
 Three things learned about unit tests on this dbt version:
 
