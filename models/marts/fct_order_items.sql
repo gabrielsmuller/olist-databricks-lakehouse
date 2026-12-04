@@ -1,0 +1,270 @@
+-- One row per item of an order. Grain: (order_id, order_item_number).
+--
+-- A fact table records events that can be measured: here, "this item was
+-- sold". Its columns are keys to the dimensions (who, what, when), a few
+-- attributes of the order itself, and MEASURES, the numbers reports add up.
+--
+-- GRAIN. The grain is what one row stands for, and everything else follows
+-- from it. Item grain was chosen because it is the finest the source offers:
+-- sales can be summed by product, seller or category, which a table with one
+-- row per order could not do (an order can hold several products from
+-- several sellers).
+--
+-- NO FAN-OUT. Every join below goes to a model with exactly one row per join
+-- key (each is tested unique), so no join can add rows. The tests on this
+-- model prove it: the row count equals the staging item count, and the price
+-- and freight totals equal the staging totals to the cent.
+--
+-- ORDERS WITH NO ITEMS have no row here: there is no item to describe. They
+-- are 670 of the landed orders (775 in the full dataset), mostly unavailable
+-- or canceled. They are all in obt_orders, with item_count = 0.
+--
+-- ORDER-LEVEL VALUES. A value that belongs to the whole order is repeated on
+-- every item row if it is simply joined in, and a sum then counts it once
+-- per item. So:
+--
+--   * Delivery measures and the review score are NOT here. They are in
+--     obt_orders, one row per order, where averaging them is correct. To
+--     analyse them by product or seller, join this table to obt_orders on
+--     order_id and decide consciously how an order with three items counts.
+--   * The payment IS here, but ALLOCATED: split across the order's items, so
+--     that the pieces add back to exactly what was paid (see below).
+--
+-- KEYS. customer_key, product_key and seller_key are read FROM the
+-- dimensions, by joining on the natural id, and not re-computed here. The
+-- dimension alone decides what its key is; when Phase 5 gives sellers and
+-- products several versions, only the join condition below changes (natural
+-- id AND purchase date within the version's validity) and this model's
+-- columns stay as they are. The natural ids are carried as well, so a row
+-- can always be traced without a join.
+--
+-- A natural id with no match in its dimension gets the unknown member's key
+-- instead of a null, so the row stays in every total (macros/unknown_key.sql).
+-- It does not happen today; a test warns if it ever does.
+
+with items as (
+
+    select * from {{ ref('stg_olist__order_items') }}
+
+),
+
+orders as (
+
+    select * from {{ ref('int_orders__delivery_metrics') }}
+
+),
+
+payments as (
+
+    select * from {{ ref('int_order_payments__aggregated_to_orders') }}
+
+),
+
+-- customer_id -> customer_unique_id: one row per customer_id
+order_customers as (
+
+    select * from {{ ref('stg_olist__customers') }}
+
+),
+
+dim_customer as (
+
+    select * from {{ ref('dim_customer') }}
+
+),
+
+dim_product as (
+
+    select * from {{ ref('dim_product') }}
+
+),
+
+dim_seller as (
+
+    select * from {{ ref('dim_seller') }}
+
+),
+
+-- PAYMENT ALLOCATION, step 1: each item's weight within its order.
+--
+-- The rule: an item receives the share of the order's payment that its own
+-- value (price + freight) is of the order's value. An item worth 30 in an
+-- order worth 100 gets 30% of whatever was paid.
+--
+-- cumulative_item_value is a running total in item order: for items worth
+-- 30, 30 and 40 it is 30, 60, 100. It is what makes the rounding exact in
+-- the next steps.
+item_weights as (
+
+    select
+        *,
+        item_price + freight_value as item_total_value,
+        sum(item_price + freight_value) over (partition by order_id) as order_items_value,
+        sum(item_price + freight_value) over (
+            partition by order_id
+            order by order_item_number
+            rows between unbounded preceding and current row
+        ) as cumulative_item_value,
+        row_number() over (partition by order_id order by order_item_number) as item_position,
+        count(*) over (partition by order_id) as order_item_count
+    from items
+
+),
+
+-- Step 2: how much of the order's payment has been handed out once this
+-- item has had its share, rounded to cents. For the LAST item of an order
+-- the share is exactly 1, so this is exactly the order's payment.
+--
+-- Rounding each item's own share instead would lose or invent cents:
+-- 100.00 over three equal items is 33.33 three times, 99.99 in all.
+--
+-- payments has one row per order, so the join cannot multiply rows. It is a
+-- left join: an order with no payment row keeps its items, with nulls.
+--
+-- If an order's items were all worth 0 the division would fail, so such an
+-- order is split evenly instead (item 2 of 4 reaches 2/4). No such order
+-- exists; the guard keeps the model from breaking if one arrives.
+item_cumulative_payments as (
+
+    select
+        item_weights.*,
+        payments._ingested_at as _payments_ingested_at,
+        round(
+            payments.total_payment_value
+            * case
+                when item_weights.order_items_value = 0
+                    then
+                        cast(item_weights.item_position as decimal(10, 2))
+                        / item_weights.order_item_count
+                else item_weights.cumulative_item_value / item_weights.order_items_value
+            end,
+            2
+        ) as cumulative_payment_value
+    from item_weights
+    left join payments
+        on item_weights.order_id = payments.order_id
+
+),
+
+-- Step 3: an item's allocation is the cumulative amount after it MINUS the
+-- cumulative amount after the item before it (lag() reads the previous row;
+-- the first item has none, hence the coalesce to 0):
+--
+--   cumulative share    1/3      2/3      3/3
+--   rounded cumulative  33.33    66.67    100.00
+--   allocated           33.33    33.34    33.33
+--
+-- Whatever the rounding does in the middle, the pieces add up to the last
+-- cumulative amount, which is the order's payment: each intermediate amount
+-- is added once and subtracted once. And no piece can be negative, because
+-- the cumulative amount never goes down.
+--
+-- The subtraction must use the previous row's ALREADY ROUNDED amount. An
+-- earlier version of this model recomputed the previous share with a second
+-- formula; the two differed in their last decimal place, one order in
+-- 80,000 landed on a different side of a half cent, and the singular test
+-- on this model caught a total that was 0.01 off.
+item_shares as (
+
+    select
+        *,
+        cumulative_payment_value - coalesce(
+            lag(cumulative_payment_value) over (
+                partition by order_id
+                order by order_item_number
+            ),
+            0
+        ) as allocated_payment_value
+    from item_cumulative_payments
+
+),
+
+joined as (
+
+    select
+        -- surrogate key of the fact row: a hash of the two columns that make
+        -- up the grain, so tests and joins have a single column to use
+        {{ dbt_utils.generate_surrogate_key([
+            'item_shares.order_id',
+            'item_shares.order_item_number'
+        ]) }} as order_item_key,
+
+        -- degenerate dimensions: identifiers of the order that have no
+        -- dimension table of their own, because everything else known about
+        -- an order is already a column here or in obt_orders
+        item_shares.order_id,
+        item_shares.order_item_number,
+
+        -- keys to the dimensions
+        coalesce(dim_customer.customer_key, {{ unknown_key() }}) as customer_key,
+        coalesce(dim_product.product_key, {{ unknown_key() }}) as product_key,
+        coalesce(dim_seller.seller_key, {{ unknown_key() }}) as seller_key,
+
+        -- role-playing date keys, all pointing at dim_date.date_day.
+        -- delivered_date is filled only for orders that are delivered AND
+        -- have a delivery date (has_delivery_measures in silver); it is null
+        -- for everything still on its way, canceled or never shipped. Null is
+        -- the honest value: "not delivered" is not a calendar day.
+        cast(orders.purchased_at as date) as purchase_date,
+        case
+            when orders.has_delivery_measures then cast(orders.delivered_to_customer_at as date)
+        end as delivered_date,
+        orders.estimated_delivery_date,
+
+        -- natural ids, kept for tracing and for the Phase 5 version lookup
+        order_customers.customer_unique_id,
+        item_shares.product_id,
+        item_shares.seller_id,
+
+        -- attributes of the order, repeated on each of its items. Safe to
+        -- filter and group by; they are not numbers, so they cannot be summed.
+        orders.order_status,
+        orders.purchased_at,
+        item_shares.shipping_limit_at,
+
+        -- additive measures: correct under any sum, by any dimension
+        item_shares.item_price,
+        item_shares.freight_value,
+        cast(item_shares.item_total_value as decimal(10, 2)) as item_total_value,
+
+        -- The item's share of what was paid for the order; see the three
+        -- allocation steps above. The items of an order add up to the
+        -- order's payment exactly.
+        --
+        -- Null when the order has no payment row (1 order in the full
+        -- dataset): nothing was recorded, which is not the same as 0 paid.
+        cast(item_shares.allocated_payment_value as decimal(10, 2)) as allocated_payment_value,
+
+        -- WATERMARKS for the incremental load (Phase 5). A row here is built
+        -- from three bronze tables, and each is loaded by its own statement
+        -- at its own time, so there is one load time per table. An
+        -- incremental run must compare each table's new rows with that
+        -- table's own column: "items newer than max(_items_ingested_at)",
+        -- and so on. _ingested_at is the latest of the three, a convenience
+        -- for "when did this row last change"; greatest() skips nulls.
+        item_shares._ingested_at as _items_ingested_at,
+        orders._ingested_at as _orders_ingested_at,
+        item_shares._payments_ingested_at,
+        greatest(
+            item_shares._ingested_at, orders._ingested_at, item_shares._payments_ingested_at
+        ) as _ingested_at
+
+    from item_shares
+    -- Left joins throughout: an item must never disappear because something
+    -- it points to is missing. Every item has an order, a product and a
+    -- seller today (tested on bronze); the not_null tests on this model
+    -- would catch a missing order.
+    left join orders
+        on item_shares.order_id = orders.order_id
+    left join order_customers
+        on orders.customer_id = order_customers.customer_id
+    left join dim_customer
+        on order_customers.customer_unique_id = dim_customer.customer_unique_id
+    left join dim_product
+        on item_shares.product_id = dim_product.product_id
+    left join dim_seller
+        on item_shares.seller_id = dim_seller.seller_id
+
+)
+
+select * from joined
