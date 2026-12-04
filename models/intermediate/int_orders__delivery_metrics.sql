@@ -1,18 +1,24 @@
 -- One row per order: the order plus its delivery measures. Grain: order_id.
 -- Same rows as stg_olist__orders; nothing is filtered out.
 --
--- Status handling. The measures are filled only when BOTH hold:
---   * order_status = 'delivered', and
---   * a customer delivery date exists.
--- Otherwise they are null, and is_delivered says which case a row is.
---   * 8 orders are 'delivered' with no delivery date: a duration cannot be
---     computed, so they are not counted as measured deliveries.
---   * 6 orders are 'canceled' but carry a delivery date: a canceled order is
---     not a delivery, so its dates do not feed the measures.
+-- Two flags, because "delivered" and "measurable" are not the same thing:
+--
+--   is_delivered            order_status = 'delivered'. Use it to COUNT
+--                           delivered orders.
+--   has_delivery_measures   is_delivered AND a customer delivery date
+--                           exists. The measures below are filled exactly
+--                           for these orders and are null for all others.
+--
+-- They differ for 8 orders in the full dataset: status 'delivered' with no
+-- delivery date, so a duration cannot be computed. Counting delivered orders
+-- by "has a measure" would lose those 8; averaging durations needs no flag at
+-- all, because avg() skips nulls.
+--
+-- Other statuses:
+--   * 6 orders are 'canceled' but carry a delivery date. A canceled order is
+--     not a delivery, so both flags are false and the dates feed no measure.
 --   * Orders still on their way have nothing to measure yet. There is no
 --     "overdue" flag, because that needs a "today" and this data ends in 2018.
--- Null (not 0, not false) is the right value for "does not apply": avg() and
--- count() skip nulls, so the averages cover measured deliveries only.
 --
 -- Late or on time is decided on DATES, not times. The estimate is a day
 -- (midnight in the source). Comparing a delivery at 15:00 with midnight of
@@ -28,10 +34,9 @@ flagged as (
 
     select
         *,
-        coalesce(
-            order_status = 'delivered' and delivered_to_customer_at is not null,
-            false
-        ) as is_delivered
+        order_status = 'delivered' as is_delivered,
+        order_status = 'delivered' and delivered_to_customer_at is not null
+            as has_delivery_measures
     from orders
 
 ),
@@ -50,10 +55,11 @@ metrics as (
         estimated_delivery_date,
 
         is_delivered,
+        has_delivery_measures,
 
         -- whole calendar days from purchase to arrival (0 = same day)
         case
-            when is_delivered
+            when has_delivery_measures
                 then datediff(cast(delivered_to_customer_at as date), cast(purchased_at as date))
         end as days_to_deliver,
 
@@ -62,12 +68,12 @@ metrics as (
 
         -- positive = days late, 0 = on the promised day, negative = days early
         case
-            when is_delivered
+            when has_delivery_measures
                 then datediff(cast(delivered_to_customer_at as date), estimated_delivery_date)
         end as delivery_delay_days,
 
         case
-            when is_delivered
+            when has_delivery_measures
                 then cast(delivered_to_customer_at as date) > estimated_delivery_date
         end as is_late,
 

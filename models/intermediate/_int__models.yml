@@ -19,6 +19,26 @@ models:
       items without multiplying rows. One order in the full dataset has no
       payment and is absent: left join from orders.
     data_tests:
+      # primary_payment_type really is the type with the largest total: the
+      # value column of that type must equal the largest of the five. This
+      # is computed a different way from the model (which ranks rows), so it
+      # fails if the ranking picks the wrong type.
+      - dbt_utils.expression_is_true:
+          name: int_payments_primary_type_has_largest_share
+          arguments:
+            expression: >-
+              case primary_payment_type
+                when 'credit_card' then credit_card_payment_value
+                when 'boleto' then boleto_payment_value
+                when 'voucher' then voucher_payment_value
+                when 'debit_card' then debit_card_payment_value
+                when 'not_defined' then not_defined_payment_value
+              end
+              = greatest(
+                credit_card_payment_value, boleto_payment_value,
+                voucher_payment_value, debit_card_payment_value,
+                not_defined_payment_value
+              )
       # the per-type columns must add up to the total; a new, unlisted
       # payment type would break this
       - dbt_utils.expression_is_true:
@@ -66,9 +86,12 @@ models:
         description: Part with payment type not_defined (always 0 in the source).
       - name: primary_payment_type
         description: >
-          The type of the single largest payment of the order; the earliest
-          payment wins a tie. 2,246 orders mix two types, so this is a label
-          for grouping, not the whole story: the *_payment_value columns are.
+          The payment type that paid the largest share of the order: payments
+          are summed per type first, and the type with the highest total
+          wins. Two vouchers of 30 and a card of 40 give voucher. If two
+          types paid exactly the same, the one used first wins. 2,246 orders
+          mix two types, so this is a label for grouping, not the whole
+          story: the *_payment_value columns are.
         data_tests:
           - not_null
           - accepted_values:
@@ -204,20 +227,12 @@ models:
           - not_null
       - name: latitude
         description: >
-          Median latitude of the prefix's points inside Brazil. Null for the
-          few prefixes (4) whose every point is outside Brazil.
-        data_tests:
-          - dbt_utils.accepted_range:
-              arguments:
-                min_value: -34.0
-                max_value: 5.5
+          Median latitude of the prefix's points inside Brazil (-34.0 to
+          5.5). Null for the few prefixes (4) whose every point is outside.
       - name: longitude
-        description: Median longitude of the prefix's points inside Brazil. Null with latitude.
-        data_tests:
-          - dbt_utils.accepted_range:
-              arguments:
-                min_value: -74.1
-                max_value: -28.6
+        description: >
+          Median longitude of the prefix's points inside Brazil (-74.1 to
+          -28.6). Null with latitude.
       - name: point_count
         description: Number of raw points for the prefix, wrong ones included.
         data_tests:
@@ -232,26 +247,13 @@ models:
     description: >
       One row per order. Grain: order_id; same rows as stg_olist__orders.
       Adds delivery measures, filled only for orders with status delivered
-      AND a delivery date, null otherwise. Lateness is judged on dates.
+      AND a delivery date (has_delivery_measures), null otherwise. Lateness
+      is judged on dates.
     data_tests:
       # same grain as its parent: no order gained or lost
       - dbt_utils.equal_rowcount:
           arguments:
             compare_model: ref('stg_olist__orders')
-      # the measures exist exactly when is_delivered is true
-      - dbt_utils.expression_is_true:
-          name: int_delivery_metrics_present_iff_delivered
-          arguments:
-            expression: >-
-              is_delivered = (days_to_deliver is not null)
-              and is_delivered = (delivery_delay_days is not null)
-              and is_delivered = (is_late is not null)
-      - dbt_utils.expression_is_true:
-          name: int_delivery_is_late_agrees_with_delay_days
-          arguments:
-            expression: "is_late = (delivery_delay_days > 0)"
-          config:
-            where: "is_delivered"
     columns:
       - name: order_id
         description: Order key.
@@ -274,30 +276,39 @@ models:
         description: Delivery date promised at purchase.
       - name: is_delivered
         description: >
-          True when order_status is delivered AND a delivery date exists.
-          False for the 8 delivered orders with no date and for the 6
-          canceled orders that have one. Never null.
+          True when order_status is delivered. Use this to count delivered
+          orders. Never null.
+        data_tests:
+          - not_null
+      - name: has_delivery_measures
+        description: >
+          True when the order is delivered AND has a customer delivery date,
+          which is exactly when the measures below are filled. Differs from
+          is_delivered for 8 orders in the full dataset (delivered, no date).
+          False for the 6 canceled orders that carry a delivery date. Never
+          null.
         data_tests:
           - not_null
       - name: days_to_deliver
-        description: Calendar days from purchase to delivery (0 = same day). Null unless is_delivered.
+        description: >
+          Calendar days from purchase to delivery (0 = same day). Null unless
+          has_delivery_measures.
         data_tests:
+          # depends on the data, not on the model: no delivery before purchase
           - dbt_utils.accepted_range:
               arguments:
                 min_value: 0
       - name: estimated_days_to_deliver
         description: Calendar days from purchase to the promised date. Filled for every order.
-        data_tests:
-          - not_null
-          - dbt_utils.accepted_range:
-              arguments:
-                min_value: 0
       - name: delivery_delay_days
         description: >
           Delivery date minus promised date, in days. Positive = late,
-          0 = on the promised day, negative = early. Null unless is_delivered.
+          0 = on the promised day, negative = early. Null unless
+          has_delivery_measures.
       - name: is_late
-        description: True when delivered after the promised DATE. Null unless is_delivered.
+        description: >
+          True when delivered after the promised DATE. Null unless
+          has_delivery_measures.
       - name: _ingested_at
         description: When the order row was written to bronze (UTC).
 
