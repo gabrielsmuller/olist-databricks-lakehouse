@@ -26,12 +26,41 @@ clean-targets:
 models:
   olist:
     staging:
-      # One model per bronze table: rename, cast, deduplicate. Views cost
-      # nothing to rebuild and always reflect the latest bronze rows.
+      # One model per bronze table: rename, cast, clean text, and keep the
+      # current row where bronze holds several versions.
+      #
+      # A VIEW is a stored query, not stored data. Building one takes about a
+      # second and no storage, and it can never be out of date: reading it
+      # reads bronze as it is right now. The cost is paid at query time, when
+      # the casts run again on every read. That is cheap here (simple
+      # expressions over at most 100k rows; geolocation is the exception, see
+      # below), and nothing but other models reads staging.
       +materialized: view
       +schema: silver
     intermediate:
-      # Joins and business logic shared by several marts.
+      # Joins, aggregations and business rules shared by several marts.
+      #
+      # Also views by default, for the same reasons. A view's query runs
+      # again every time something reads it: once for each test on it and
+      # once for each model built on top of it, on every `dbt build`. That
+      # repeated work is the price, and it is small while the logic is light
+      # (the whole silver layer builds and tests in about 90 seconds). What
+      # views here do NOT cost is dashboard time: dashboards read the marts,
+      # which are tables. A table at this layer would mostly store a second
+      # copy of data the mart stores anyway.
+      #
+      # The other options, and why not:
+      #   table        right when a model is expensive AND read many times.
+      #                One model qualifies and overrides this default in its
+      #                own config() block:
+      #                int_geolocation__collapsed_to_zip_prefix (a median
+      #                over a million rows of static data).
+      #   ephemeral    no object in the warehouse at all: dbt pastes the
+      #                query into its consumers as a CTE. Rejected because an
+      #                ephemeral model cannot be queried to debug it or to
+      #                reconcile its numbers, and it is no cheaper than a
+      #                view: the query still runs inside every consumer.
+      #   incremental  Phase 5; only worth its complexity on the big fact.
       +materialized: view
       +schema: silver
     marts:

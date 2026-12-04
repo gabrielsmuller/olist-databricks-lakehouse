@@ -55,7 +55,9 @@ jobs:
         run: dbt parse --target ci
 
       - name: Lint SQL
-        run: sqlfluff lint models
+        # models/ holds the models; tests/ holds this project's own generic
+        # tests, which are SQL templates too.
+        run: sqlfluff lint models tests
 
       # The ingestion scripts need a real workspace, so CI cannot run them.
       # Compiling them still catches syntax errors.

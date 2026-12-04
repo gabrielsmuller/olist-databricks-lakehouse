@@ -1,0 +1,382 @@
+version: 2
+
+# Properties of the intermediate models. Each one states its grain in the
+# first line of its description and proves it with unique + not_null.
+#
+# Two kinds of test recur here:
+#   * unique on the key: the model has the grain it claims, so joining to it
+#     cannot multiply rows;
+#   * sum_matches (tests/generic/sum_matches.sql): the model kept the same
+#     totals as the staging model it aggregates, so nothing was lost or
+#     counted twice on the way.
+# Together they are the guard against fan-out.
+
+models:
+  - name: int_order_payments__aggregated_to_orders
+    description: >
+      One row per order that has at least one payment. Grain: order_id.
+      Payments summed per order, so that they can be joined to orders or
+      items without multiplying rows. One order in the full dataset has no
+      payment and is absent: left join from orders.
+    data_tests:
+      # primary_payment_type really is the type with the largest total: the
+      # value column of that type must equal the largest of the five. This
+      # is computed a different way from the model (which ranks rows), so it
+      # fails if the ranking picks the wrong type.
+      - dbt_utils.expression_is_true:
+          name: int_payments_primary_type_has_largest_share
+          arguments:
+            expression: >-
+              case primary_payment_type
+                when 'credit_card' then credit_card_payment_value
+                when 'boleto' then boleto_payment_value
+                when 'voucher' then voucher_payment_value
+                when 'debit_card' then debit_card_payment_value
+                when 'not_defined' then not_defined_payment_value
+              end
+              = greatest(
+                credit_card_payment_value, boleto_payment_value,
+                voucher_payment_value, debit_card_payment_value,
+                not_defined_payment_value
+              )
+      # the per-type columns must add up to the total; a new, unlisted
+      # payment type would break this
+      - dbt_utils.expression_is_true:
+          name: int_payments_type_split_adds_up
+          arguments:
+            expression: >-
+              credit_card_payment_value + boleto_payment_value
+              + voucher_payment_value + debit_card_payment_value
+              + not_defined_payment_value = total_payment_value
+    columns:
+      - name: order_id
+        description: "Order key. Unique here: this is the payments trap, resolved."
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_olist__orders')
+                field: order_id
+      - name: payment_count
+        description: Number of payment rows of the order.
+        data_tests:
+          - not_null
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_payments')
+                to_expression: "1"
+      - name: total_payment_value
+        description: Everything paid for the order, in BRL, all payment types together.
+        data_tests:
+          - not_null
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_payments')
+                to_expression: payment_value
+      - name: credit_card_payment_value
+        description: Part of the total paid by credit card. 0 when none.
+      - name: boleto_payment_value
+        description: Part paid by boleto (a Brazilian bank slip). 0 when none.
+      - name: voucher_payment_value
+        description: Part paid with vouchers. 0 when none.
+      - name: debit_card_payment_value
+        description: Part paid by debit card. 0 when none.
+      - name: not_defined_payment_value
+        description: Part with payment type not_defined (always 0 in the source).
+      - name: primary_payment_type
+        description: >
+          The payment type that paid the largest share of the order: payments
+          are summed per type first, and the type with the highest total
+          wins. Two vouchers of 30 and a card of 40 give voucher. If two
+          types paid exactly the same, the one used first wins. 2,246 orders
+          mix two types, so this is a label for grouping, not the whole
+          story: the *_payment_value columns are.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [credit_card, boleto, voucher, debit_card, not_defined]
+      - name: payment_type_count
+        description: Number of different payment types used on the order (1 or 2).
+      - name: max_payment_installments
+        description: Highest number of instalments among the order's payments.
+      - name: _ingested_at
+        description: Latest load time among the order's payment rows (UTC).
+
+  - name: int_order_items__aggregated_to_orders
+    description: >
+      One row per order that has at least one item. Grain: order_id. Item
+      totals per order. 775 orders in the full dataset have no items and are
+      absent: left join from orders.
+    columns:
+      - name: order_id
+        description: Order key.
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_olist__orders')
+                field: order_id
+      - name: item_count
+        description: Number of items in the order (up to 21).
+        data_tests:
+          - not_null
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_items')
+                to_expression: "1"
+      - name: distinct_product_count
+        description: Number of different products in the order.
+      - name: distinct_seller_count
+        description: Number of different sellers fulfilling the order (up to 5).
+      - name: total_item_price
+        description: Sum of item prices in BRL, freight excluded.
+        data_tests:
+          - not_null
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_items')
+                to_expression: item_price
+      - name: total_freight_value
+        description: Sum of the items' freight in BRL.
+        data_tests:
+          - not_null
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_items')
+                to_expression: freight_value
+      - name: total_order_value
+        description: >
+          total_item_price + total_freight_value. Close to, but NOT always
+          equal to, total_payment_value: 303 orders in the full dataset differ
+          by more than a cent (instalment interest, vouchers, rounding).
+      - name: _ingested_at
+        description: Latest load time among the order's item rows (UTC).
+
+  - name: int_order_reviews__latest_per_order
+    description: >
+      One row per order that has at least one review. Grain: order_id. When
+      an order has several reviews, the one answered last is kept. Orders
+      with no review (768 in the full dataset) are absent: left join.
+    columns:
+      - name: order_id
+        description: "Order key. Unique here: this is the reviews trap, resolved."
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_olist__orders')
+                field: order_id
+      - name: review_id
+        description: >
+          The review kept for the order. NOT unique: one review can be
+          attached to several orders, each of which keeps it.
+        data_tests:
+          - not_null
+      - name: review_score
+        description: Score of the kept review, 1 (worst) to 5 (best).
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3, 4, 5]
+                quote: false
+      - name: review_comment_title
+        description: Optional title of the kept review, in Portuguese.
+      - name: review_comment_message
+        description: Optional text of the kept review, in Portuguese.
+      - name: review_sent_date
+        description: Day the survey of the kept review was sent.
+      - name: review_answered_at
+        description: When the kept review was answered; the latest among the order's reviews.
+      - name: review_count
+        description: How many reviews the order has in staging (1 to 3).
+        data_tests:
+          - not_null
+          # every staging review is accounted for by exactly one order
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__order_reviews')
+                to_expression: "1"
+      - name: _ingested_at
+        description: Load time of the kept review row (UTC).
+
+  - name: int_geolocation__collapsed_to_zip_prefix
+    description: >
+      One row per zip code prefix. Grain: geolocation_zip_code_prefix. A
+      lookup built from the raw points: median position (points outside
+      Brazil ignored) and the most frequent city/state pair. Stored as a
+      table. Not every customer or seller zip prefix is in it (157 customer
+      prefixes and 7 sellers are missing in the source): left join.
+    columns:
+      - name: geolocation_zip_code_prefix
+        description: "Zip prefix. Unique here: this is the geolocation trap, resolved."
+        data_tests:
+          - unique
+          - not_null
+      - name: geolocation_city
+        description: Most frequent city name among the prefix's points (no accents).
+        data_tests:
+          - not_null
+      - name: geolocation_state
+        description: State of the most frequent (city, state) pair.
+        data_tests:
+          - not_null
+      - name: latitude
+        description: >
+          Median latitude of the prefix's points inside Brazil (-34.0 to
+          5.5). Null for the few prefixes (4) whose every point is outside.
+      - name: longitude
+        description: >
+          Median longitude of the prefix's points inside Brazil (-74.1 to
+          -28.6). Null with latitude.
+      - name: point_count
+        description: Number of raw points for the prefix, wrong ones included.
+        data_tests:
+          - not_null
+          # every raw point belongs to exactly one prefix row
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__geolocation')
+                to_expression: "1"
+
+  - name: int_orders__delivery_metrics
+    description: >
+      One row per order. Grain: order_id; same rows as stg_olist__orders.
+      Adds delivery measures, filled only for orders with status delivered
+      AND a delivery date (has_delivery_measures), null otherwise. Lateness
+      is judged on dates.
+    data_tests:
+      # same grain as its parent: no order gained or lost
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: ref('stg_olist__orders')
+    columns:
+      - name: order_id
+        description: Order key.
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_id
+        description: Per-order customer key (not a person).
+      - name: order_status
+        description: Where the order is in its life cycle.
+      - name: purchased_at
+        description: When the order was placed (local time, no time zone).
+      - name: approved_at
+        description: When payment was approved.
+      - name: delivered_to_carrier_at
+        description: When the order was handed to the carrier. Unreliable; not used in the measures.
+      - name: delivered_to_customer_at
+        description: When the customer received the order.
+      - name: estimated_delivery_date
+        description: Delivery date promised at purchase.
+      - name: is_delivered
+        description: >
+          True when order_status is delivered. Use this to count delivered
+          orders. Never null.
+        data_tests:
+          - not_null
+      - name: has_delivery_measures
+        description: >
+          True when the order is delivered AND has a customer delivery date,
+          which is exactly when the measures below are filled. Differs from
+          is_delivered for 8 orders in the full dataset (delivered, no date).
+          False for the 6 canceled orders that carry a delivery date. Never
+          null.
+        data_tests:
+          - not_null
+      - name: days_to_deliver
+        description: >
+          Calendar days from purchase to delivery (0 = same day). Null unless
+          has_delivery_measures.
+        data_tests:
+          # depends on the data, not on the model: no delivery before purchase
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: estimated_days_to_deliver
+        description: Calendar days from purchase to the promised date. Filled for every order.
+      - name: delivery_delay_days
+        description: >
+          Delivery date minus promised date, in days. Positive = late,
+          0 = on the promised day, negative = early. Null unless
+          has_delivery_measures.
+      - name: is_late
+        description: >
+          True when delivered after the promised DATE. Null unless
+          has_delivery_measures.
+      - name: _ingested_at
+        description: When the order row was written to bronze (UTC).
+
+  - name: int_products__with_category
+    description: >
+      One row per product (current version). Grain: product_id; same rows as
+      stg_olist__products. Adds the English category through a left join, so
+      products with no category or no translation are kept.
+    data_tests:
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: ref('stg_olist__products')
+    columns:
+      - name: product_id
+        description: Product key.
+        data_tests:
+          - unique
+          - not_null
+      - name: product_category_name
+        description: Category in Portuguese, as in the source. Null for 610 products.
+      - name: product_category
+        description: >
+          Category for reporting, never null: the English name; the
+          Portuguese name for the 2 categories with no translation;
+          'unknown' when the product has no category.
+        data_tests:
+          - not_null
+      - name: has_category_translation
+        description: True when product_category is a real English name from the translation table.
+        data_tests:
+          - not_null
+      - name: _ingested_at
+        description: When this product version was written to bronze (UTC). Serves as "updated at".
+      - name: _source_file
+        description: Bronze landing file of this product version.
+
+  - name: int_customers__unique_customers
+    description: >
+      One row per person with at least one landed order. Grain:
+      customer_unique_id. Built from orders (not from the customers table,
+      which also holds people whose orders have not landed). The address is
+      the one on the person's most recent order.
+    columns:
+      - name: customer_unique_id
+        description: "The person. Unique here: this is the customer trap, resolved."
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_zip_code_prefix
+        description: Zip prefix on the person's most recent order.
+        data_tests:
+          - not_null
+      - name: customer_city
+        description: City on the person's most recent order.
+      - name: customer_state
+        description: State on the person's most recent order.
+        data_tests:
+          - not_null
+      - name: order_count
+        description: Number of landed orders placed by the person. Above 1 for repeat buyers.
+        data_tests:
+          - not_null
+          # every landed order belongs to exactly one person
+          - sum_matches:
+              arguments:
+                to: ref('stg_olist__orders')
+                to_expression: "1"
+      - name: first_purchased_at
+        description: When the person's first landed order was placed.
+      - name: last_purchased_at
+        description: When the person's most recent landed order was placed.

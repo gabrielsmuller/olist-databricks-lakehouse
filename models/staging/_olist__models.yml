@@ -1,0 +1,527 @@
+version: 2
+
+# Properties of the staging models: descriptions and tests.
+#
+# A *generic test* is a named, reusable query that returns the rows breaking a
+# rule; zero rows means it passed. dbt ships four (unique, not_null,
+# accepted_values, relationships), the dbt_utils package adds more
+# (dbt_utils.accepted_range, ...), and tests/generic/ holds this project's own.
+# Listing a test under a column runs it on that column; listing it under the
+# model runs it on the whole model.
+#
+# The first tests of every model state its GRAIN, the thing one row stands
+# for: unique + not_null on the key. If the grain ever breaks, every join
+# downstream silently multiplies rows, so this is the test that matters most.
+#
+# Every test here was checked against the full dataset, including the months
+# not yet landed (2018-06 to 2018-10), so landing them should not turn a test
+# red. Where the data breaks an obvious expectation, the description says so
+# and no test asserts it.
+
+models:
+  - name: stg_olist__orders
+    description: >
+      One row per order. Renamed and typed; no rows removed. Timestamps are
+      timestamp_ntz (local wall-clock time, no time zone) exactly as written
+      in the source, with no time zone conversion applied.
+    data_tests:
+      # Two tests, two different guarantees.
+      #
+      # 1. No conversion was applied in this model. Bronze cut the orders
+      #    into files by the month written in the raw text
+      #    (orders_2018-05.csv). Had the model converted the time zone, orders
+      #    placed near midnight on the last day of a month would land in
+      #    another month and stop matching their file name. This test says
+      #    nothing about the column TYPE: it would pass with a plain timestamp
+      #    too, as long as the session reading it is in UTC.
+      - dbt_utils.expression_is_true:
+          name: stg_orders_purchase_month_matches_landing_file
+          arguments:
+            expression: >-
+              date_format(purchased_at, 'yyyy-MM')
+              = regexp_extract(_source_file, 'orders_([0-9]{4}-[0-9]{2})[.]csv$', 1)
+      # 2. The type is the one that cannot shift later. timestamp_ntz has no
+      #    time zone, so the value reads the same in any session. If someone
+      #    changes the cast to a plain timestamp, this fails.
+      - dbt_utils.expression_is_true:
+          name: stg_orders_timestamps_have_no_time_zone
+          arguments:
+            expression: >-
+              typeof(purchased_at) = 'timestamp_ntz'
+              and typeof(approved_at) = 'timestamp_ntz'
+              and typeof(delivered_to_carrier_at) = 'timestamp_ntz'
+              and typeof(delivered_to_customer_at) = 'timestamp_ntz'
+      # Sanity of the order's timeline. Only the orderings that really hold
+      # are asserted: the carrier date is NOT always after the purchase (166
+      # orders) nor before the customer delivery (23 orders) in the source.
+      - dbt_utils.expression_is_true:
+          name: stg_orders_approved_not_before_purchase
+          arguments:
+            expression: "approved_at >= purchased_at"
+          config:
+            where: "approved_at is not null"
+      - dbt_utils.expression_is_true:
+          name: stg_orders_delivered_not_before_purchase
+          arguments:
+            expression: "delivered_to_customer_at >= purchased_at"
+          config:
+            where: "delivered_to_customer_at is not null"
+      - dbt_utils.expression_is_true:
+          name: stg_orders_estimate_not_before_purchase
+          arguments:
+            expression: "estimated_delivery_date >= cast(purchased_at as date)"
+    columns:
+      - name: order_id
+        description: Order key.
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_id
+        description: >
+          Key to stg_olist__customers. TRAP: identifies this order's customer
+          record, not a person; it is different on every order (hence unique
+          here). The person is customer_unique_id on the customers model.
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_olist__customers')
+                field: customer_id
+      - name: order_status
+        description: Where the order is in its life cycle.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values:
+                  - created
+                  - approved
+                  - invoiced
+                  - processing
+                  - shipped
+                  - delivered
+                  - unavailable
+                  - canceled
+      - name: purchased_at
+        description: When the order was placed (local time, no time zone).
+        data_tests:
+          - not_null
+      - name: approved_at
+        description: When payment was approved. Null for 160 orders in the full dataset.
+      - name: delivered_to_carrier_at
+        description: >
+          When the order was handed to the carrier. Null until shipped. Not
+          reliable for ordering events: it is earlier than the purchase on 166
+          orders.
+      - name: delivered_to_customer_at
+        description: >
+          When the customer received the order. Null until delivered; also
+          null for 8 orders whose status is delivered, and filled for 6
+          canceled orders.
+      - name: estimated_delivery_date
+        description: Delivery date promised at purchase. A date; the source time is always midnight.
+        data_tests:
+          - not_null
+      - name: _ingested_at
+        description: When the loader wrote this row to bronze (UTC). For incremental loads.
+        data_tests:
+          - not_null
+      - name: _source_file
+        description: Bronze landing file of this row; its name carries the purchase month.
+
+  - name: stg_olist__order_items
+    description: >
+      One row per item of an order. Grain: (order_id, order_item_number).
+      Renamed and typed; no rows removed. 775 orders in the full dataset have
+      no items, so they have no row here.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [order_id, order_item_number]
+    columns:
+      - name: order_id
+        description: The order this item belongs to.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_olist__orders')
+                field: order_id
+      - name: order_item_number
+        description: Position of the item within its order, starting at 1 (order_item_id in the source).
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 1
+      - name: product_id
+        description: The product sold.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_olist__products')
+                field: product_id
+      - name: seller_id
+        description: The seller who fulfils this item. An order can involve several sellers.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_olist__sellers')
+                field: seller_id
+      - name: shipping_limit_at
+        description: Deadline for the seller to hand the item to the carrier.
+        data_tests:
+          - not_null
+      - name: item_price
+        description: Price of this item in BRL, freight excluded. Always above zero.
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                inclusive: false
+      - name: freight_value
+        description: Freight charged for this item in BRL. Zero for some items (free shipping).
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: _ingested_at
+        description: When the loader wrote this row to bronze (UTC). For incremental loads.
+        data_tests:
+          - not_null
+
+  - name: stg_olist__order_payments
+    description: >
+      One row per payment of an order. Grain: (order_id, payment_sequence).
+      TRAP: an order can have several payments (up to 29), so order_id is NOT
+      unique here and this model must never be joined straight to order
+      items. Use int_order_payments__aggregated_to_orders for that.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [order_id, payment_sequence]
+    columns:
+      - name: order_id
+        description: The order paid for. Repeats when an order has several payments.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_olist__orders')
+                field: order_id
+      - name: payment_sequence
+        description: >
+          Number of the payment within the order (payment_sequential in the
+          source). Starts at 1 but can have gaps: 80 orders have no payment
+          numbered 1.
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 1
+      - name: payment_type
+        description: Payment method. Three rows in the full dataset carry not_defined (value 0).
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [credit_card, boleto, voucher, debit_card, not_defined]
+      - name: payment_installments
+        description: Number of instalments chosen. 0 on two credit card payments in the source.
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: payment_value
+        description: Amount of this payment in BRL. Can be 0 (nine rows), never negative.
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: _ingested_at
+        description: When the loader wrote this row to bronze (UTC). For incremental loads.
+        data_tests:
+          - not_null
+
+  - name: stg_olist__order_reviews
+    description: >
+      One row per (review_id, order_id). TRAP: review_id is NOT unique (the
+      same review can be attached to several orders) and order_id is NOT
+      unique (an order can have up to three reviews). Nothing is removed here;
+      int_order_reviews__latest_per_order picks one review per order.
+    data_tests:
+      # The only grain that holds in the source.
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [review_id, order_id]
+      - dbt_utils.expression_is_true:
+          name: stg_reviews_answered_not_before_sent
+          arguments:
+            expression: "cast(review_answered_at as date) >= review_sent_date"
+    columns:
+      - name: review_id
+        description: Review identifier. Repeats across orders, so there is no unique test.
+        data_tests:
+          - not_null
+      - name: order_id
+        description: The order reviewed. Repeats when an order has several reviews.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_olist__orders')
+                field: order_id
+      - name: review_score
+        description: Score from 1 (worst) to 5 (best).
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3, 4, 5]
+                # compare as numbers; by default the values are quoted as text
+                quote: false
+      - name: review_comment_title
+        description: Optional title, in Portuguese. Whitespace removed from both ends; null when empty.
+      - name: review_comment_message
+        description: >
+          Optional free text, in Portuguese. Whitespace removed from both
+          ends (line breaks too); null when nothing is left. May contain line
+          breaks inside.
+        data_tests:
+          # The clean-up really ran: no whitespace of any kind at either end,
+          # and no empty string. (\\s in a SQL string is the regex \s.)
+          - dbt_utils.expression_is_true:
+              arguments:
+                expression: >-
+                  not rlike '^\\s|\\s$|^$'
+              config:
+                where: "review_comment_message is not null"
+      - name: review_sent_date
+        description: Day the satisfaction survey was sent (review_creation_date in the source).
+        data_tests:
+          - not_null
+      - name: review_answered_at
+        description: When the customer answered. Decides which review wins when an order has several.
+        data_tests:
+          - not_null
+      - name: _ingested_at
+        description: When the loader wrote this row to bronze (UTC). For incremental loads.
+        data_tests:
+          - not_null
+
+  - name: stg_olist__customers
+    description: >
+      One row per customer_id. TRAP: customer_id is generated per order, so
+      this is one row per ORDER's customer record, not per person. The person
+      is customer_unique_id, which repeats here by design. Holds records for
+      orders not landed yet (bronze loads it in full). For one row per person
+      use int_customers__unique_customers.
+    columns:
+      - name: customer_id
+        description: Per-order customer key; what stg_olist__orders.customer_id points to.
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_unique_id
+        description: >
+          The person. NOT unique in this model: someone who ordered three
+          times has three rows. Its uniqueness is tested where it should
+          hold, on int_customers__unique_customers.
+        data_tests:
+          - not_null
+      - name: customer_zip_code_prefix
+        description: First five digits of the zip code. Text, so leading zeros survive.
+        data_tests:
+          - not_null
+          # proves no leading zero was lost on the way (01037 must not be 1037)
+          - dbt_utils.expression_is_true:
+              arguments:
+                expression: "rlike '^[0-9]{5}$'"
+      - name: customer_city
+        description: City, lower case, single spaces, no accents.
+        data_tests:
+          - not_null
+      - name: customer_state
+        description: Two-letter Brazilian state code, upper case.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                # an anchor (&name) names this list; *name reuses it below
+                values: &brazilian_states
+                  [AC, AL, AM, AP, BA, CE, DF, ES, GO, MA, MG, MS, MT, PA,
+                   PB, PE, PI, PR, RJ, RN, RO, RR, RS, SC, SE, SP, TO]
+      - name: _ingested_at
+        description: When the loader wrote this row to bronze (UTC).
+        data_tests:
+          - not_null
+
+  - name: stg_olist__sellers
+    description: >
+      One row per seller: the current version. Bronze keeps every version
+      (a change batch appends a new row for a seller that "moved"); this model
+      keeps the latest by _ingested_at. History stays in bronze. The address
+      changes are synthetic; see docs/BRONZE.md.
+    columns:
+      - name: seller_id
+        description: Seller key. Unique here, unlike in bronze after a change batch.
+        data_tests:
+          # one row per seller...
+          - unique
+          - not_null
+          # ...and it is the NEWEST one. unique alone would also pass if the
+          # model kept the oldest version of every seller.
+          - is_latest_version_of:
+              arguments:
+                history: source('bronze', 'sellers')
+      - name: seller_zip_code_prefix
+        description: First five digits of the zip code. Text, so leading zeros survive.
+        data_tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              arguments:
+                expression: "rlike '^[0-9]{5}$'"
+      - name: seller_city
+        description: >
+          City as typed by the seller, lower case, single spaces, no accents.
+          Still dirty for a few sellers ('sao paulo / sao paulo', an e-mail
+          address, a zip code): staging normalises form, it does not guess
+          meaning. For a reliable city use the geolocation lookup by zip prefix.
+        data_tests:
+          - not_null
+          # the clean-up really ran: no doubled, leading or trailing space
+          - dbt_utils.expression_is_true:
+              arguments:
+                expression: "not rlike '  |^ | $'"
+      - name: seller_state
+        description: Two-letter Brazilian state code, upper case.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: *brazilian_states
+      - name: _ingested_at
+        description: >
+          When this version was written to bronze (UTC). Changes when a new
+          version of the seller arrives, so it can serve as "updated at".
+        data_tests:
+          - not_null
+      - name: _source_file
+        description: Bronze landing file of this version. Tells a change batch from the first load.
+        data_tests:
+          - not_null
+
+  - name: stg_olist__products
+    description: >
+      One row per product: the current version, chosen as in
+      stg_olist__sellers (latest _ingested_at). History stays in bronze. The
+      category is still in Portuguese; int_products__with_category adds
+      English. The category changes are synthetic; see docs/BRONZE.md.
+    columns:
+      - name: product_id
+        description: Product key. Unique here, unlike in bronze after a change batch.
+        data_tests:
+          - unique
+          - not_null
+          # the row kept is the newest version, not just any single one
+          - is_latest_version_of:
+              arguments:
+                history: source('bronze', 'products')
+      - name: product_category_name
+        description: Category in Portuguese. Null for 610 products.
+      - name: product_name_length
+        description: Characters in the product name (product_name_lenght in the source). Null for 610 products.
+      - name: product_description_length
+        description: Characters in the description (product_description_lenght in the source).
+      - name: product_photos_count
+        description: Number of photos published (product_photos_qty in the source).
+      - name: product_weight_g
+        description: Weight in grams. Null for 2 products; 0 for 4.
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: product_length_cm
+        description: Package length in centimetres.
+      - name: product_height_cm
+        description: Package height in centimetres.
+      - name: product_width_cm
+        description: Package width in centimetres.
+      - name: _ingested_at
+        description: When this version was written to bronze (UTC). Serves as "updated at".
+        data_tests:
+          - not_null
+      - name: _source_file
+        description: Bronze landing file of this version. Tells a change batch from the first load.
+        data_tests:
+          - not_null
+
+  - name: stg_olist__geolocation
+    description: >
+      One row per raw geolocation point; NO key. TRAP: about a million rows
+      for 19,015 zip prefixes, a quarter of them exact repeats. Not
+      deduplicated on purpose (a repeat is one more observation of the same
+      point). Never join to this model: join to
+      int_geolocation__collapsed_to_zip_prefix, where the one-row-per-prefix
+      grain is tested.
+    columns:
+      - name: geolocation_zip_code_prefix
+        description: First five digits of the zip code. NOT unique. Text, so leading zeros survive.
+        data_tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              arguments:
+                expression: "rlike '^[0-9]{5}$'"
+      - name: latitude
+        description: Latitude in decimal degrees. A few points are far outside Brazil.
+        data_tests:
+          - not_null
+      - name: longitude
+        description: Longitude in decimal degrees.
+        data_tests:
+          - not_null
+      - name: geolocation_city
+        description: >
+          City, lower case, single spaces, accents removed so that spellings
+          match. Five rows keep garbled characters from the source
+          ('sa£o paulo'); they are outvoted when the prefix is collapsed.
+        data_tests:
+          - not_null
+          # the clean-up really ran: no doubled, leading or trailing space
+          - dbt_utils.expression_is_true:
+              arguments:
+                expression: "not rlike '  |^ | $'"
+      - name: geolocation_state
+        description: Two-letter Brazilian state code, upper case.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: *brazilian_states
+      - name: _ingested_at
+        description: When the loader wrote this row to bronze (UTC).
+
+  - name: stg_olist__product_category_name_translation
+    description: >
+      One row per Portuguese category name with its English name (71 rows).
+      Two categories used by products are missing from it.
+    columns:
+      - name: product_category_name
+        description: Category in Portuguese; joins to stg_olist__products.
+        data_tests:
+          - unique
+          - not_null
+      - name: product_category_name_english
+        description: Category in English.
+        data_tests:
+          - unique
+          - not_null
+      - name: _ingested_at
+        description: When the loader wrote this row to bronze (UTC).

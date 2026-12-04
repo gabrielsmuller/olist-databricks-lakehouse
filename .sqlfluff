@@ -16,6 +16,13 @@
 templater = jinja
 dialect = databricks
 max_line_length = 100
+# ST06 (structure.column_order) wants every plain column listed before any
+# calculated one. The models here list columns by meaning instead (keys, then
+# attributes, then dates, then amounts, then load metadata), with a cast or a
+# clean-up wherever the column needs one. In a staging model nearly every
+# column is a cast, so the rule would sort columns by "was it cast?", which
+# tells a reader nothing. Turned off on purpose.
+exclude_rules = ST06
 
 [sqlfluff:templater:jinja]
 apply_dbt_builtins = True
