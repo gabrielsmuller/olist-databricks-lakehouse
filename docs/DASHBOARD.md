@@ -135,7 +135,9 @@ Three consequences worth knowing when reading the pages:
   The gap is small in this data (74 of July 2018's 6,292 orders were still open) but
   it is the kind of bias a live dashboard always has at its right-hand edge.
 - **Reviews include orders that never arrived**, which is why the page shows "Not
-  delivered" as its own bar: 2,675 reviewed orders, average score 1.73.
+  delivered" as its own bar: 2,675 reviewed orders, average score 1.73. Strictly the
+  bar means "no measured delivery": it also holds the 8 orders with status delivered
+  and no delivery date (average 4.5), too few to move it.
 
 This differs slightly from the example queries in [GOLD.md](GOLD.md#example-queries),
 which count sales orders without requiring items. The dashboard adds `has_items`, which
@@ -265,10 +267,12 @@ group by is_late;
 -- false | 83498 | 4.283
 ```
 
-The same comparison was repeated with a date range (purchases from 2018-01-01 to
-2018-06-30) applied to the dataset queries, to check that the ratios stay right under
-a filter: revenue 6,556,380.41, 40,876 orders, average order value 160.40; 40,270
-delivered, late rate 8.63%; 40,884 reviewed, average score 4.037.
+The same comparison was repeated with a date range, purchases from 2018-01-01 to
+2018-06-30, to check that the ratios stay right under a filter: the range was applied
+to the dataset queries on one side and added to the `where` of the plain queries on
+the other. Both gave revenue 6,556,380.41 (also from the fact), 40,876 orders, average
+order value 160.40; 40,270 delivered, late rate 8.63%, 13.24 days against 25.11
+promised; 40,884 reviewed, average score 4.037, 4.271 on time and 2.128 late.
 
 How the "Dashboard" column was obtained is a limit of this check: the dashboard was
 not open, so each widget's fields were run as a SQL query around its dataset's query
@@ -370,7 +374,7 @@ address contains the workspace host. dbt does not read the dashboard: keeping
 | The four dataset queries on the warehouse | All run; row counts in [The datasets](#the-datasets) |
 | Every widget's fields as SQL around its dataset (25 widgets with data, and the filter's column on all four datasets) | All run. Every field a chart draws exists in its query |
 | Reconciliation with plain SQL on gold | Table above: 13 figures equal |
-| The same under a date range | Equal |
+| The same under a date range, on both sides | Equal |
 | `deploy_dashboard.py` | Created the draft; a read-back equals the committed file. `--dry-run`, `--sync`, `--check` and a second deploy (update) run |
 
 **Not run, not seen:**

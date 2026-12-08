@@ -92,7 +92,9 @@
         "-- WHICH ORDERS COUNT (the where clause below): every order with a review,\n",
         "-- WHATEVER ITS STATUS. A customer whose order was canceled or never arrived\n",
         "-- still gave a score, and those are the scores a business most needs to see.\n",
-        "-- delivery_outcome says which case each order is.\n",
+        "-- delivery_outcome says which case each order is. 'Not delivered' means \"no\n",
+        "-- measured delivery\": canceled, unavailable, still on its way, and also the\n",
+        "-- few orders with status delivered but no delivery date.\n",
         "--\n",
         "-- The widgets compute:\n",
         "--   reviewed orders   SUM(reviewed_order)   (the column is always 1)\n",
@@ -1653,7 +1655,7 @@
                 "showTitle": true,
                 "title": "Average score by delivery outcome",
                 "showDescription": true,
-                "description": "Not delivered: canceled, unavailable or still on its way."
+                "description": "Not delivered: canceled, unavailable or still on its way, and the few delivered orders with no delivery date."
               }
             }
           },

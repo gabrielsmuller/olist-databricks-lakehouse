@@ -5,7 +5,9 @@
 -- WHICH ORDERS COUNT (the where clause below): every order with a review,
 -- WHATEVER ITS STATUS. A customer whose order was canceled or never arrived
 -- still gave a score, and those are the scores a business most needs to see.
--- delivery_outcome says which case each order is.
+-- delivery_outcome says which case each order is. 'Not delivered' means "no
+-- measured delivery": canceled, unavailable, still on its way, and also the
+-- few orders with status delivered but no delivery date.
 --
 -- The widgets compute:
 --   reviewed orders   SUM(reviewed_order)   (the column is always 1)

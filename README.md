@@ -8,8 +8,8 @@ tables, dbt turns them into a tested star schema with type 2 history and an
 incrementally loaded fact, a scheduled Databricks job lands the next month and
 rebuilds everything every week, GitHub Actions checks each pull request, and a
 dashboard defined as code reads the result. Everything runs on the free tier, with no
-cloud account and no bill, and every figure in the documentation was measured on the
-warehouse, with what was *not* verified listed next to it.
+cloud account and no bill. The documentation says where each figure was measured,
+and lists what was *not* verified next to what was.
 
 ## Architecture
 
@@ -45,7 +45,7 @@ flowchart TD
 
     subgraph gh["GitHub"]
         repo["this repository"]
-        ci["Actions on each pull request<br/>parse, lint, unit tests,<br/>dbt build into ci_pr&lt;n&gt;_* schemas"]
+        ci["Actions on each pull request<br/>parse, lint, unit tests,<br/>dbt build into ci_prN_* schemas<br/>(N = pull request number)"]
     end
 
     zip --> loader --> landing
@@ -201,10 +201,15 @@ dbt deps
 ```powershell
 . .\scripts\load-env.ps1
 python ingestion\load_bronze.py --through 2018-05
+python ingestion\simulate_changes.py --batch 1
+python ingestion\simulate_changes.py --batch 2
 dbt build
 ```
 
-That gives the `dev` schemas. The scheduled job, which builds `prod`, and the
+That gives the `dev` schemas. The two change batches are needed: the seed of
+effective dates lists them, and a test fails while bronze and the seed disagree.
+(This short path was assembled from the phases as they were run, one after another,
+on one workspace; it has not been replayed end to end on an empty one.) The scheduled job, which builds `prod`, and the
 dashboard are each one command more:
 
 ```powershell
