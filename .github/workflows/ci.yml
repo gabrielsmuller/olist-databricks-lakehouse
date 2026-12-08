@@ -80,10 +80,10 @@ jobs:
         # tests, which are SQL templates too.
         run: sqlfluff lint models tests
 
-      # The ingestion scripts need a real workspace, so CI cannot run them.
+      # The ingestion and deploy scripts need a real workspace, so CI cannot run them.
       # Compiling them still catches syntax errors.
       - name: Check ingestion scripts compile
-        run: python -m compileall -q ingestion
+        run: python -m compileall -q ingestion scripts
 
   build:
     name: Build on warehouse
@@ -166,7 +166,8 @@ jobs:
       # can carry more: with a wrong HTTP path it prints the numeric
       # workspace id, which is not one of the secrets, so GitHub would not
       # mask it. Every dbt command below is therefore piped through `sed`,
-      # which blanks any run of 12 or more digits. `dbt debug` is never run
+      # which blanks any run of 12 or more digits (-u: line by line, so the
+      # log still arrives as dbt prints it). `dbt debug` is never run
       # here: it prints the host and the HTTP path on purpose. logs/ and
       # target/ are not uploaded as artifacts for the same reason.
 
@@ -175,14 +176,14 @@ jobs:
       # the "first build" below into an incremental one.
       - name: Drop leftover schemas
         if: steps.secrets.outputs.ready == 'true'
-        run: dbt run-operation drop_ci_schemas --target ci 2>&1 | sed -E 's/[0-9]{12,}/[digits]/g'
+        run: dbt run-operation drop_ci_schemas --target ci 2>&1 | sed -u -E 's/[0-9]{12,}/[digits]/g'
 
       # Seeds, snapshots, models, data tests and unit tests, in DAG order,
       # into empty schemas: every table is created from scratch, the
       # snapshots take their first picture, and the fact is a full build.
       - name: Build and test (first run, empty schemas)
         if: steps.secrets.outputs.ready == 'true'
-        run: dbt build --target ci 2>&1 | sed -E 's/[0-9]{12,}/[digits]/g'
+        run: dbt build --target ci 2>&1 | sed -u -E 's/[0-9]{12,}/[digits]/g'
 
       # The same command again. Nothing has changed in bronze, so the result
       # must be the same, but the code that runs is different: the fact's
@@ -191,11 +192,11 @@ jobs:
       # run alone would never execute those paths on the warehouse.
       - name: Build and test (second run, incremental)
         if: steps.secrets.outputs.ready == 'true'
-        run: dbt build --target ci 2>&1 | sed -E 's/[0-9]{12,}/[digits]/g'
+        run: dbt build --target ci 2>&1 | sed -u -E 's/[0-9]{12,}/[digits]/g'
 
       # always(): also when a step above failed or the run was cancelled, so
       # a red build does not leave three schemas behind. The macro refuses
       # any target but ci and any prefix that could be dev or prod.
       - name: Drop the pull request's schemas
         if: always() && steps.secrets.outputs.ready == 'true'
-        run: dbt run-operation drop_ci_schemas --target ci 2>&1 | sed -E 's/[0-9]{12,}/[digits]/g'
+        run: dbt run-operation drop_ci_schemas --target ci 2>&1 | sed -u -E 's/[0-9]{12,}/[digits]/g'

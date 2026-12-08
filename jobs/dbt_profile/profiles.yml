@@ -1,5 +1,5 @@
 # The dbt profile used ONLY by the scheduled Databricks job
-# (jobs/olist_pipeline.yml, `profiles_directory`). Local work and CI use the
+# (jobs/olist_pipeline.yml passes --profiles-dir). Local work and CI use the
 # profiles.yml in the repository root.
 #
 # WHY A SECOND FILE. A dbt task that is given no profile gets one generated
@@ -32,7 +32,9 @@ olist:
       http_path: "/sql/1.0/warehouses/{{ env_var('DBT_WAREHOUSE_ID') }}"
       token: "{{ env_var('DBT_ACCESS_TOKEN') }}"
       # The catalog every Free Edition workspace is created with
-      # (docs/SETUP.md step 2). Change it here if yours differs.
+      # (docs/SETUP.md step 2). Change it here if yours differs:
+      # scripts/deploy_job.py refuses to deploy when this is not the
+      # DATABRICKS_CATALOG the landing task is given.
       catalog: workspace
       # Only the fallback for a node with no +schema; every model, seed and
       # snapshot in this project has one (dbt_project.yml).

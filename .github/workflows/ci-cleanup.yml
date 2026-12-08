@@ -79,4 +79,4 @@ jobs:
 
       - name: Drop the pull request's schemas
         if: steps.secrets.outputs.ready == 'true'
-        run: dbt run-operation drop_ci_schemas --target ci 2>&1 | sed -E 's/[0-9]{12,}/[digits]/g'
+        run: dbt run-operation drop_ci_schemas --target ci 2>&1 | sed -u -E 's/[0-9]{12,}/[digits]/g'

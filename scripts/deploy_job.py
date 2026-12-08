@@ -1,8 +1,9 @@
 """Create or update the scheduled Databricks job from jobs/olist_pipeline.yml.
 
     . .\\scripts\\load-env.ps1
-    python scripts\\deploy_job.py                    # deploy, schedule paused
-    python scripts\\deploy_job.py --unpause          # deploy, schedule running
+    python scripts\\deploy_job.py                    # deploy; a new job starts paused
+    python scripts\\deploy_job.py --unpause          # deploy and switch the schedule on
+    python scripts\\deploy_job.py --pause            # deploy and switch the schedule off
     python scripts\\deploy_job.py --branch my-branch # the job checks out another branch
     python scripts\\deploy_job.py --run plan         # deploy, then start one run and wait
     python scripts\\deploy_job.py --dry-run          # print the settings, connect to nothing
@@ -16,13 +17,18 @@ The script is safe to repeat. It looks for a job with the name in the YAML:
 if there is one it is overwritten with these settings (its run history is
 kept), otherwise it is created. It refuses to guess if two jobs have the name.
 
+Two settings are deliberately NOT taken from the YAML when the job exists,
+because they are decisions made at the keyboard and a routine redeploy must
+not undo them: whether the schedule is paused (changed only by --pause or
+--unpause) and the failure e-mail (changed only by setting OLIST_NOTIFY_EMAIL).
+
 Credentials come from the same environment variables as everything else
 (DATABRICKS_HOST, DATABRICKS_TOKEN, DATABRICKS_CATALOG). The token is used
 here, on your machine, to call the API. It is not put into the job.
 
 To be told by e-mail when a run fails, set OLIST_NOTIFY_EMAIL before
 deploying. The address goes into the job's settings in the workspace and
-nowhere in the repository.
+nowhere in the repository. Once set it stays until you deploy with another.
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ import yaml
 
 REPO = Path(__file__).resolve().parent.parent
 JOB_FILE = REPO / "jobs" / "olist_pipeline.yml"
+JOB_PROFILE = REPO / "jobs" / "dbt_profile" / "profiles.yml"
 REQUIREMENTS = REPO / "requirements.txt"
 
 
@@ -84,8 +91,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Create or update the scheduled Databricks job.")
     parser.add_argument("--branch", default="main",
                         help="Branch the job checks out on every run (default: main).")
-    parser.add_argument("--unpause", action="store_true",
-                        help="Deploy with the schedule running. Without it the schedule is paused.")
+    schedule = parser.add_mutually_exclusive_group()
+    schedule.add_argument("--unpause", action="store_true", help="Switch the schedule on.")
+    schedule.add_argument("--pause", action="store_true", help="Switch the schedule off.")
     parser.add_argument("--run", choices=["next", "plan", "none"], metavar="LAND",
                         help="After deploying, start one run with land=LAND (next, plan or none) "
                              "and wait for it.")
@@ -118,16 +126,37 @@ def main() -> int:
             sys.exit(f"Expected exactly one SQL warehouse, found {len(warehouses)}.")
 
         settings = load_settings(args.branch, catalog, warehouses[0].id)
-        settings["schedule"]["pause_status"] = "UNPAUSED" if args.unpause else "PAUSED"
-        notify = os.environ.get("OLIST_NOTIFY_EMAIL", "").strip()
-        if notify:
-            settings["email_notifications"] = {"on_failure": [notify]}
+
+        # The landing task loads into DATABRICKS_CATALOG; the dbt task builds
+        # in the catalog written in its profile. They must be the same one.
+        profile = yaml.safe_load(JOB_PROFILE.read_text(encoding="utf-8"))
+        profile_catalog = profile["olist"]["outputs"]["prod"]["catalog"]
+        if profile_catalog != catalog:
+            sys.exit(f"jobs/dbt_profile/profiles.yml builds in catalog {profile_catalog!r} but "
+                     "DATABRICKS_CATALOG is another. Edit the profile to match.")
 
         name = settings["name"]
         matches = [job for job in workspace.jobs.list(name=name) if job.settings.name == name]
         if len(matches) > 1:
             sys.exit(f"{len(matches)} jobs are named {name!r}. Delete the extras in the "
                      "Jobs UI, then deploy again.")
+
+        # Pause state and failure e-mail: keep what the existing job has,
+        # unless this call says otherwise (see the top of this file).
+        current = workspace.jobs.get(matches[0].job_id).settings if matches else None
+        if args.unpause or args.pause:
+            settings["schedule"]["pause_status"] = "UNPAUSED" if args.unpause else "PAUSED"
+        elif current and current.schedule and current.schedule.pause_status:
+            settings["schedule"]["pause_status"] = current.schedule.pause_status.value
+        notify = os.environ.get("OLIST_NOTIFY_EMAIL", "").strip()
+        if notify:
+            settings["email_notifications"] = {"on_failure": [notify]}
+        elif current and current.email_notifications and current.email_notifications.on_failure:
+            settings["email_notifications"] = {
+                "on_failure": list(current.email_notifications.on_failure)
+            }
+            notify = "kept"
+
         if matches:
             job_id = matches[0].job_id
             # "reset" replaces ALL settings of the job with the ones sent, so
@@ -142,7 +171,7 @@ def main() -> int:
             print(f"Created job {name!r}.")
         print(f"  branch: {args.branch}   schedule: {settings['schedule']['quartz_cron_expression']} "
               f"{settings['schedule']['timezone_id']}, {settings['schedule']['pause_status']}   "
-              f"failure e-mail: {'set' if notify else 'not set'}")
+              f"failure e-mail: {('kept' if notify == 'kept' else 'set') if notify else 'not set'}")
 
         if not args.run:
             return 0

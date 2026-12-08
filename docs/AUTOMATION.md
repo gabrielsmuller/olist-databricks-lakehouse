@@ -120,6 +120,14 @@ with a target called `prod`. The root `profiles.yml` has one, but it reads
 `DATABRICKS_HOST`, `DATABRICKS_HTTP_PATH` and `DATABRICKS_TOKEN`, and none of those
 exists inside a job.
 
+The profile is passed on each command (`--profiles-dir jobs/dbt_profile --target prod`)
+and not through the task's `profiles_directory` setting. The API documents that
+setting as allowed only when the task has no `warehouse_id`, and the task must keep
+its `warehouse_id`: the three variables were seen on a task that had one. The same
+documentation says a generated profile "can be overridden on a per-command basis by
+using the `--profiles-dir` command line argument". **This combination is the first
+thing to prove when the job runs**: it is taken from the documentation, not from a run.
+
 ### Landing inside the workspace
 
 `load_bronze.py` cuts the monthly files out of a zip on the PC. A job cannot do that,
@@ -191,8 +199,10 @@ the UI the same is **Run now with different parameters**.
 
 ### Schedule, concurrency, failures
 
-- **Schedule: 09:00 UTC every Monday**, deployed **paused**. `deploy_job.py --unpause`
-  switches it on. Weekly, not daily: three months are left to land, each run costs a
+- **Schedule: 09:00 UTC every Monday.** A newly created job starts **paused**;
+  `deploy_job.py --unpause` switches the schedule on and `--pause` off. A deploy with
+  neither flag leaves it as it is, so redeploying or using `--run` never changes it
+  by accident. The failure e-mail is kept the same way. Weekly, not daily: three months are left to land, each run costs a
   few minutes of the warehouse, and Free Edition stops all compute for the day when
   its quota is used up.
 - **`max_concurrent_runs: 1`, with queueing.** The incremental fact's high-water marks
@@ -437,8 +447,13 @@ reminder that a pipeline on a free tier can stop for reasons the repository cann
 **Not run:**
 
 - The job itself: `deploy_job.py` beyond `--dry-run`, `land_next_month.py` on Spark,
-  the dbt task with `jobs/dbt_profile` (including whether `DBT_HOST` is in the form
-  dbt-databricks accepts), a `spark_python_task` from a git source.
+  the dbt task with `--profiles-dir jobs/dbt_profile` next to a `warehouse_id`
+  (including whether `DBT_HOST` is in the form dbt-databricks accepts), a
+  `spark_python_task` from a git source.
+- `load_bronze.py` loading through the warehouse since `olist_common.py` was changed
+  (the SQL connection now opens on first use, and the `COPY INTO` text moved into a
+  function). Its `--dry-run` passes and the statement was compared, byte for byte,
+  with the one the previous version builds; the upload path ran during staging.
 - **The first prod build, the 2018-07 landing, and the equality check on prod.**
 - The warehouse job in GitHub Actions (the secrets were not set), the cleanup
   workflow, and the `::add-mask::` lines.

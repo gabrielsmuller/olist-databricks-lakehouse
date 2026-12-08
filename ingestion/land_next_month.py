@@ -161,6 +161,13 @@ def main() -> int:
                     and os.path.getsize(target_path) == int(entry["bytes"])):
                 os.makedirs(os.path.dirname(target_path), exist_ok=True)
                 shutil.copyfile(source_path, target_path)
+            # Check the copy BEFORE loading it. COPY INTO marks a path as
+            # loaded once it has read it; a short file loaded now could never
+            # be loaded again in full.
+            if os.path.getsize(target_path) != int(entry["bytes"]):
+                sys.exit(f"{target_path} is {os.path.getsize(target_path)} bytes after the "
+                         f"copy; the manifest says {entry['bytes']}. Nothing was loaded from "
+                         "it. Start the job again.")
 
             with open(source_path, encoding="utf-8", newline="") as handle:
                 columns = next(csv.reader(handle))

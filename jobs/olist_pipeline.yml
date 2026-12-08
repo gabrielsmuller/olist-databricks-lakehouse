@@ -41,8 +41,9 @@ timeout_seconds: 3600
 # minutes of a small warehouse, and Free Edition stops all compute for the
 # day once its quota is used up.
 #
-# PAUSED in the file: deploying never starts a schedule by accident.
-# `deploy_job.py --unpause` switches it on.
+# PAUSED in the file: a job that is created starts with its schedule off.
+# `deploy_job.py --unpause` switches it on, `--pause` off again; a deploy
+# with neither leaves the schedule as it is in the workspace.
 schedule:
   quartz_cron_expression: "0 0 9 ? * MON"
   timezone_id: UTC
@@ -117,8 +118,13 @@ tasks:
   #                             order. One command on purpose: the fact must
   #                             never be built without the dimensions it reads
   #
-  #    profiles_directory: the job has its own profiles.yml
-  #    (jobs/dbt_profile/). It explains why.
+  #    --profiles-dir jobs/dbt_profile --target prod: the job has its own
+  #    profiles.yml, and that file explains why. It is given on each command
+  #    and not as the task's `profiles_directory` setting, because the API
+  #    allows that setting only on a task WITHOUT a warehouse_id, and this
+  #    task needs the warehouse_id: it is what makes Databricks hand the
+  #    run its connection variables (DBT_HOST, DBT_ACCESS_TOKEN,
+  #    DBT_WAREHOUSE_ID).
   - task_key: dbt_build
     description: dbt deps, source freshness and build on the prod target.
     depends_on:
@@ -126,9 +132,8 @@ tasks:
     environment_key: dbt
     dbt_task:
       source: GIT
-      profiles_directory: jobs/dbt_profile
       warehouse_id: ${WAREHOUSE_ID}
       commands:
         - dbt deps
-        - dbt source freshness --target prod
-        - dbt build --target prod
+        - dbt source freshness --profiles-dir jobs/dbt_profile --target prod
+        - dbt build --profiles-dir jobs/dbt_profile --target prod
