@@ -195,4 +195,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Exit only on failure. A Databricks Python task runs the file inside
+    # IPython, where even `sys.exit(0)` surfaces as a SystemExit exception
+    # and the task is marked FAILED (seen on the first run of this job).
+    # Ending normally is what counts as success there.
+    exit_code = main()
+    if exit_code:
+        sys.exit(exit_code)
