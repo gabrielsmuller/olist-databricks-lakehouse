@@ -1,0 +1,82 @@
+name: CI cleanup
+
+# Drops a pull request's schemas (ci_pr<number>_silver, _gold, _snapshots)
+# when the pull request is closed, merged or not.
+#
+# The build job in ci.yml already drops them at the end of every run. This
+# is the safety net for the runs where that step never happened: the runner
+# died, the run timed out, or GitHub cancelled it.
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  drop:
+    name: Drop pull request schemas
+    runs-on: ubuntu-latest
+    # Forks never had schemas: their builds are skipped (see ci.yml).
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 10
+
+    # The same group as the build job, so this waits for a build that is
+    # still running instead of dropping schemas underneath it.
+    concurrency:
+      group: ci-warehouse-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+
+    env:
+      DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+      DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
+      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+      DATABRICKS_CATALOG: ${{ secrets.DATABRICKS_CATALOG }}
+      DBT_CI_SCHEMA: ci_pr${{ github.event.pull_request.number }}
+      DO_NOT_TRACK: "1"
+
+    steps:
+      - name: Check that the secrets are set
+        id: secrets
+        run: |
+          if [ -n "$DATABRICKS_HOST" ] && [ -n "$DATABRICKS_HTTP_PATH" ] \
+              && [ -n "$DATABRICKS_TOKEN" ] && [ -n "$DATABRICKS_CATALOG" ]; then
+            echo "::add-mask::${DATABRICKS_HTTP_PATH##*/}"
+            echo "::add-mask::${DATABRICKS_HOST%%.*}"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Cleanup skipped: the DATABRICKS_* repository secrets are not all set."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The BASE branch (main), not the pull request's code: after a merge
+      # the pull request's own ref may be gone, and the macro that drops the
+      # schemas is the one already reviewed and merged.
+      - uses: actions/checkout@v7
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+
+      - uses: actions/setup-python@v7
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        if: steps.secrets.outputs.ready == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Install dbt packages
+        if: steps.secrets.outputs.ready == 'true'
+        run: dbt deps
+
+      - name: Drop the pull request's schemas
+        if: steps.secrets.outputs.ready == 'true'
+        run: dbt run-operation drop_ci_schemas --target ci 2>&1 | sed -E 's/[0-9]{12,}/[digits]/g'
