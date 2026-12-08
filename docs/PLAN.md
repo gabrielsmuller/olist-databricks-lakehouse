@@ -17,7 +17,7 @@ Two goals, equally weighted:
 | Platform, storage, compute | Databricks Free Edition | Delta tables in Unity Catalog, serverless SQL warehouse |
 | Cloud | None managed directly | Free Edition is hosted by Databricks; no AWS account or bill. An S3 landing zone is a possible later extension, not part of this plan |
 | Transformation | dbt Core with `dbt-databricks` | Runs locally and in CI |
-| Orchestration | Databricks Jobs | Scheduled `dbt build` |
+| Orchestration | Databricks Jobs | Scheduled landing and `dbt build`, defined in `jobs/olist_pipeline.yml` |
 | CI | GitHub Actions | `dbt build` on each pull request |
 | BI | Databricks AI/BI dashboard | Lives in the workspace, no extra account. Power BI was considered and left out |
 
@@ -27,6 +27,8 @@ Two goals, equally weighted:
 - Unity Catalog is available: one workspace, one metastore. No account console.
 - At most five concurrent job tasks. Outbound internet is limited to a short allowlist,
   so data arrives by upload to a Unity Catalog volume, not by download inside Databricks.
+- A job can run a dbt task on serverless compute with no stored token: it checks the
+  public repository out, installs dbt and reaches the package hub (tested in Phase 6).
 - dbt Core runs locally and in GitHub Actions, connecting to the SQL warehouse with
   `dbt-databricks`. Personal access tokens work on Free Edition (confirmed in Phase 2)
   and are the only authentication used; the token needs write access to SQL, files and
@@ -89,12 +91,16 @@ review session with fresh context. Phases run one at a time because they share f
 | 4 | Gold | Star schema and `obt_orders`, with relationship and grain tests | Dimensional modelling, surrogate keys, fan-out |
 | 5a | History | Type 2 `dim_seller` and `dim_product` derived from bronze, effective dates in a seed, the fact's point-in-time join, dbt snapshots side by side | SCD2, validity ranges, effective vs load time, seeds, snapshots |
 | 5b | The gaps | Incremental fact proved equal to a full rebuild, 2018-06 landed in pieces, change batch 2 captured by the snapshots, unit tests, source freshness reviewed, docs site with an exposure | `is_incremental()`, merge strategy, watermarks, late-arriving data, `on_schema_change`, unit tests, doc blocks, exposures |
-| 6 | Automation | Scheduled Databricks job; GitHub Actions running `dbt build` on each pull request | Jobs, CI for data, slim CI with `state:modified` |
+| 6 | Automation | Scheduled Databricks job, defined as code, that lands the next month and builds prod; GitHub Actions running `dbt build` on each pull request | Jobs and tasks, job parameters, serverless environments, idempotent landing, CI for data, secrets and forks, slim CI with `state:modified` (explained, not added) |
 | 7 | Output | Dashboard (sales by month, delivery delays, review scores); README with architecture diagram | AI/BI dashboards, presenting a project |
 
-**Status (4 December 2026):** phases 1 to 5a are merged; 5b is in review. Bronze holds
-purchases through 2018-06 and change batches 1 and 2. Four months (2018-07 to 2018-10)
-are held back for the scheduled job of Phase 6.
+**Status (8 December 2026):** phases 1 to 5b are merged; 6 is in review and **not
+finished**. Its code is written (job, landing inside the workspace, CI, docs) and its
+pre-flight tests passed, but the workspace stopped accepting work before the job could
+be deployed: `prod` has not been built and no month has landed through the job
+([AUTOMATION.md](AUTOMATION.md#what-was-run-and-what-was-not)). Bronze holds purchases
+through 2018-06 and change batches 1 and 2. Four months (2018-07 to 2018-10) are
+staged in the `upstream` volume, waiting for the job.
 
 Phase 5 was split in two pull requests because history and incremental loading each
 change how the fact is built, and each is easier to review and to study alone. 5a

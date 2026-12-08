@@ -80,6 +80,24 @@ step of landing June 2018 in pieces. Unit tests pin the logic that real data can
 browsable documentation site with lineage down to the planned dashboard. All of this is
 explained in [docs/INCREMENTAL.md](docs/INCREMENTAL.md).
 
+## Automation
+
+Two things run without a command being typed, both explained in
+[docs/AUTOMATION.md](docs/AUTOMATION.md):
+
+- **A scheduled Databricks job**, defined in
+  [jobs/olist_pipeline.yml](jobs/olist_pipeline.yml) and deployed with
+  `python scripts\deploy_job.py`. Each run lands the next held-back month into bronze
+  from inside the workspace, checks source freshness and runs `dbt build` on the `prod`
+  target. It stores no token: the code comes from this public repository and Databricks
+  signs the run in as the job's owner.
+- **CI on every pull request** ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
+  parse and lint, then `dbt build` twice on the warehouse in schemas of the pull
+  request's own, which are dropped afterwards.
+
+The job has not been deployed yet and the warehouse half of CI has not run yet; the
+page above says exactly what was tested and what was not.
+
 ## Where things get built
 
 Every target reads the same raw tables in the `bronze` schema. What differs is where
