@@ -13,6 +13,10 @@ adds two things that run without anyone typing a command:
 > rebuild from scratch: 105,401 rows, 0 different. The warehouse half of CI has **not**
 > run on GitHub, because the repository secrets are not set. The full list is under
 > [What was run](#what-was-run-and-what-was-not).
+>
+> **Since then:** the pull request was merged and the job redeployed to follow `main`
+> with its schedule on (read back from the workspace on the evening of 8 December).
+> No scheduled run has happened yet; the first is due on Monday 14 December 2026.
 
 ## The pieces
 
