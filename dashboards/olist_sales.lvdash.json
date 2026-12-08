@@ -1,0 +1,1846 @@
+{
+  "datasets": [
+    {
+      "name": "sales_orders",
+      "displayName": "Sales orders (order grain, obt_orders)",
+      "queryLines": [
+        "-- Dataset \"sales_orders\": one row per order that counts as a sale.\n",
+        "-- Read from gold.obt_orders, the one-row-per-order table, so summing a value\n",
+        "-- here can never count an order twice.\n",
+        "--\n",
+        "-- WHICH ORDERS COUNT AS SALES (the where clause below):\n",
+        "--   * not canceled and not unavailable: those orders were never fulfilled;\n",
+        "--   * at least one item: an order with no item rows has no basket value\n",
+        "--     (total_order_value is null), so it can add nothing to revenue, and\n",
+        "--     leaving it out keeps  average order value = revenue / orders  exact.\n",
+        "-- Orders still on their way (shipped, invoiced, processing, approved) ARE\n",
+        "-- sales: the customer bought, the parcel has not arrived yet.\n",
+        "--\n",
+        "-- The widgets compute:\n",
+        "--   revenue               SUM(sales_value)\n",
+        "--   orders                SUM(sale_order)     (the column is always 1)\n",
+        "--   average order value   AVG(sales_value)\n",
+        "--\n",
+        "-- The dashboard's date filter acts on purchase_date, the day of the order.\n",
+        "\n",
+        "select\n",
+        "    order_id,\n",
+        "    purchase_date,\n",
+        "    customer_state,\n",
+        "    order_status,\n",
+        "    1 as sale_order,\n",
+        "    -- item prices plus freight: the project's definition of \"sales\"\n",
+        "    total_order_value as sales_value\n",
+        "from gold.obt_orders\n",
+        "where\n",
+        "    order_status not in ('canceled', 'unavailable')\n",
+        "    and has_items\n"
+      ]
+    },
+    {
+      "name": "delivered_orders",
+      "displayName": "Delivered orders (order grain, obt_orders)",
+      "queryLines": [
+        "-- Dataset \"delivered_orders\": one row per order whose delivery can be\n",
+        "-- measured. Read from gold.obt_orders.\n",
+        "--\n",
+        "-- WHICH ORDERS COUNT (the where clause below): has_delivery_measures, which\n",
+        "-- is \"status is delivered AND a delivery date exists\". Only these orders can\n",
+        "-- be called late or on time. Canceled orders, and orders still on their way,\n",
+        "-- are not here: there is no arrival to compare with the promise.\n",
+        "--\n",
+        "-- The widgets compute:\n",
+        "--   measured orders            SUM(measured_order)   (the column is always 1)\n",
+        "--   late rate                  AVG(late_order)       (1 if late, else 0)\n",
+        "--   average days to deliver    AVG(days_to_deliver)\n",
+        "--   average days promised      AVG(days_promised)\n",
+        "--\n",
+        "-- \"Late\" is decided on dates: delivered on a day after the estimated\n",
+        "-- delivery date. delivery_delay_days is positive for late, 0 for the\n",
+        "-- promised day, negative for early.\n",
+        "--\n",
+        "-- review_score is here (null when the order has no review) for the chart of\n",
+        "-- review score against delay, which needs delivered orders only.\n",
+        "\n",
+        "select\n",
+        "    order_id,\n",
+        "    purchase_date,\n",
+        "    customer_state,\n",
+        "    1 as measured_order,\n",
+        "    cast(is_late as int) as late_order,\n",
+        "    case when is_late then 'Late' else 'On time or early' end as delivery_outcome,\n",
+        "    days_to_deliver,\n",
+        "    estimated_days_to_deliver as days_promised,\n",
+        "    delivery_delay_days,\n",
+        "    -- For the distribution chart. Everything beyond 30 days either way is\n",
+        "    -- stacked on the end bars, so that one order 188 days late does not\n",
+        "    -- stretch the axis until the rest is unreadable.\n",
+        "    greatest(least(delivery_delay_days, 30), -30) as delay_days_capped,\n",
+        "    review_score\n",
+        "from gold.obt_orders\n",
+        "where has_delivery_measures\n"
+      ]
+    },
+    {
+      "name": "reviewed_orders",
+      "displayName": "Reviewed orders (order grain, obt_orders)",
+      "queryLines": [
+        "-- Dataset \"reviewed_orders\": one row per order that has a review. Read from\n",
+        "-- gold.obt_orders, where an order with several reviews already carries only\n",
+        "-- the one answered last, so an order is counted once.\n",
+        "--\n",
+        "-- WHICH ORDERS COUNT (the where clause below): every order with a review,\n",
+        "-- WHATEVER ITS STATUS. A customer whose order was canceled or never arrived\n",
+        "-- still gave a score, and those are the scores a business most needs to see.\n",
+        "-- delivery_outcome says which case each order is.\n",
+        "--\n",
+        "-- The widgets compute:\n",
+        "--   reviewed orders   SUM(reviewed_order)   (the column is always 1)\n",
+        "--   average score     AVG(review_score)     (1 to 5)\n",
+        "--\n",
+        "-- A review is dated here by its order's purchase_date, like everything else\n",
+        "-- on the dashboard, not by the day the review was written.\n",
+        "\n",
+        "select\n",
+        "    order_id,\n",
+        "    purchase_date,\n",
+        "    1 as reviewed_order,\n",
+        "    review_score,\n",
+        "    case\n",
+        "        when is_late then 'Delivered late'\n",
+        "        when has_delivery_measures then 'Delivered on time'\n",
+        "        else 'Not delivered'\n",
+        "    end as delivery_outcome,\n",
+        "    -- the same score, kept only for one group, so a tile can average it\n",
+        "    case when has_delivery_measures and not is_late then review_score end as review_score_on_time,\n",
+        "    case when is_late then review_score end as review_score_late\n",
+        "from gold.obt_orders\n",
+        "where has_review\n"
+      ]
+    },
+    {
+      "name": "sales_by_category",
+      "displayName": "Sales by product category (fact and dim_product)",
+      "queryLines": [
+        "-- Dataset \"sales_by_category\": one row per purchase day and product\n",
+        "-- category, read from the star (gold.fct_order_items and gold.dim_product).\n",
+        "-- Used only by the \"Revenue by product category\" chart.\n",
+        "--\n",
+        "-- Why the fact and not obt_orders: an order can hold items of several\n",
+        "-- categories, so a category cut has to be made at ITEM grain. The value\n",
+        "-- summed is item_total_value (price plus freight of the item), which adds up\n",
+        "-- to obt_orders.total_order_value per order, so this chart's total equals\n",
+        "-- the Revenue tile.\n",
+        "--\n",
+        "-- The join is on product_key, the key of one VERSION of a product: each\n",
+        "-- item is counted under the category its product had on the day of the\n",
+        "-- sale (dim_product is a type 2 dimension). product_key is unique in the\n",
+        "-- dimension, so the join cannot multiply fact rows.\n",
+        "--\n",
+        "-- Same status rule as the sales tiles: canceled and unavailable orders are\n",
+        "-- left out. Every fact row has an item by definition.\n",
+        "--\n",
+        "-- A chart of 70-odd categories is unreadable, so the ten largest by revenue\n",
+        "-- over ALL landed data keep their name and the rest are grouped. The ranking\n",
+        "-- ignores the dashboard's date filter on purpose: the bars stay the same\n",
+        "-- ten when the dates change, only their lengths move.\n",
+        "\n",
+        "with items as (\n",
+        "\n",
+        "    select\n",
+        "        f.purchase_date,\n",
+        "        p.product_category,\n",
+        "        f.item_total_value\n",
+        "    from gold.fct_order_items as f\n",
+        "    inner join gold.dim_product as p\n",
+        "        on f.product_key = p.product_key\n",
+        "    where f.order_status not in ('canceled', 'unavailable')\n",
+        "\n",
+        "),\n",
+        "\n",
+        "ranked as (\n",
+        "\n",
+        "    select\n",
+        "        product_category,\n",
+        "        row_number() over (order by sum(item_total_value) desc, product_category) as category_rank\n",
+        "    from items\n",
+        "    group by product_category\n",
+        "\n",
+        ")\n",
+        "\n",
+        "select\n",
+        "    items.purchase_date,\n",
+        "    case\n",
+        "        when ranked.category_rank <= 10 then items.product_category\n",
+        "        else 'all other categories'\n",
+        "    end as product_category,\n",
+        "    count(*) as items_sold,\n",
+        "    sum(items.item_total_value) as sales_value\n",
+        "from items\n",
+        "inner join ranked\n",
+        "    on items.product_category = ranked.product_category\n",
+        "group by all\n"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "sales",
+      "displayName": "Sales",
+      "layout": [
+        {
+          "widget": {
+            "name": "sales_intro",
+            "multilineTextboxSpec": {
+              "lines": [
+                "# Sales\n",
+                "\n",
+                "Orders that were not canceled or unavailable and have at least one item, by purchase date. **Revenue** is item prices plus freight, in Brazilian reais (BRL). The first and the last months on the charts can be partial: see *Latest purchase date*."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "sales_revenue",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sales_orders",
+                  "fields": [
+                    {
+                      "name": "sum(sales_value)",
+                      "expression": "SUM(`sales_value`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(sales_value)",
+                  "displayName": "Revenue (BRL)",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "BRL",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Revenue"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "sales_order_count",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sales_orders",
+                  "fields": [
+                    {
+                      "name": "sum(sale_order)",
+                      "expression": "SUM(`sale_order`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(sale_order)",
+                  "displayName": "Orders",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Orders"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "sales_aov",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sales_orders",
+                  "fields": [
+                    {
+                      "name": "avg(sales_value)",
+                      "expression": "AVG(`sales_value`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(sales_value)",
+                  "displayName": "Revenue / orders (BRL)",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "BRL",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Average order value"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "sales_data_through",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sales_orders",
+                  "fields": [
+                    {
+                      "name": "max(purchase_date)",
+                      "expression": "MAX(`purchase_date`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "max(purchase_date)",
+                  "displayName": "Newest order in the selection"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Latest purchase date"
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "sales_revenue_by_month",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sales_orders",
+                  "fields": [
+                    {
+                      "name": "monthly(purchase_date)",
+                      "expression": "DATE_TRUNC(\"MONTH\", `purchase_date`)"
+                    },
+                    {
+                      "name": "sum(sales_value)",
+                      "expression": "SUM(`sales_value`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "monthly(purchase_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Purchase month"
+                },
+                "y": {
+                  "fieldName": "sum(sales_value)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Revenue (BRL)"
+                  },
+                  "displayName": "Revenue (BRL)",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "BRL",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Revenue by month"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 12,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "sales_orders_by_month",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sales_orders",
+                  "fields": [
+                    {
+                      "name": "monthly(purchase_date)",
+                      "expression": "DATE_TRUNC(\"MONTH\", `purchase_date`)"
+                    },
+                    {
+                      "name": "sum(sale_order)",
+                      "expression": "SUM(`sale_order`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "monthly(purchase_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Purchase month"
+                },
+                "y": {
+                  "fieldName": "sum(sale_order)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Orders"
+                  },
+                  "displayName": "Orders",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Orders by month"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "sales_aov_by_month",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sales_orders",
+                  "fields": [
+                    {
+                      "name": "monthly(purchase_date)",
+                      "expression": "DATE_TRUNC(\"MONTH\", `purchase_date`)"
+                    },
+                    {
+                      "name": "avg(sales_value)",
+                      "expression": "AVG(`sales_value`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "monthly(purchase_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Purchase month"
+                },
+                "y": {
+                  "fieldName": "avg(sales_value)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Average order value (BRL)"
+                  },
+                  "displayName": "Average order value (BRL)",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "BRL",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Average order value by month"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 11,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "sales_revenue_by_category",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sales_by_category",
+                  "fields": [
+                    {
+                      "name": "product_category",
+                      "expression": "`product_category`"
+                    },
+                    {
+                      "name": "sum(sales_value)",
+                      "expression": "SUM(`sales_value`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "sum(sales_value)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Revenue (BRL)"
+                  },
+                  "displayName": "Revenue (BRL)",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "BRL",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "product_category",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "x-reversed"
+                    }
+                  },
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "displayName": "Product category"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Revenue by product category",
+                "showDescription": true,
+                "description": "The ten largest categories over all data, the rest grouped. Each item counts under the category its product had when it was sold."
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 17,
+            "width": 6,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "sales_revenue_by_state",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sales_orders",
+                  "fields": [
+                    {
+                      "name": "customer_state",
+                      "expression": "`customer_state`"
+                    },
+                    {
+                      "name": "sum(sales_value)",
+                      "expression": "SUM(`sales_value`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "customer_state",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "y-reversed"
+                    }
+                  },
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "displayName": "Customer state"
+                },
+                "y": {
+                  "fieldName": "sum(sales_value)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Revenue (BRL)"
+                  },
+                  "displayName": "Revenue (BRL)",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "BRL",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Revenue by customer state",
+                "showDescription": true,
+                "description": "The state the order was shipped to."
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 17,
+            "width": 6,
+            "height": 8
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    },
+    {
+      "name": "delivery",
+      "displayName": "Delivery delays",
+      "layout": [
+        {
+          "widget": {
+            "name": "delivery_intro",
+            "multilineTextboxSpec": {
+              "lines": [
+                "# Delivery delays\n",
+                "\n",
+                "Orders that were delivered and have a delivery date, by purchase date. An order is **late** when it arrived on a day after the estimated delivery date shown to the customer. Orders still on their way are not counted, so the rate of the newest months can still rise."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "delivery_measured",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "delivered_orders",
+                  "fields": [
+                    {
+                      "name": "sum(measured_order)",
+                      "expression": "SUM(`measured_order`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(measured_order)",
+                  "displayName": "Delivered, with a delivery date",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Delivered orders"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "delivery_late_rate",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "delivered_orders",
+                  "fields": [
+                    {
+                      "name": "avg(late_order)",
+                      "expression": "AVG(`late_order`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(late_order)",
+                  "displayName": "Late orders / delivered orders",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Late rate"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "delivery_days",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "delivered_orders",
+                  "fields": [
+                    {
+                      "name": "avg(days_to_deliver)",
+                      "expression": "AVG(`days_to_deliver`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(days_to_deliver)",
+                  "displayName": "Purchase to arrival, average",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Days to deliver"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "delivery_days_promised",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "delivered_orders",
+                  "fields": [
+                    {
+                      "name": "avg(days_promised)",
+                      "expression": "AVG(`days_promised`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(days_promised)",
+                  "displayName": "Purchase to estimate, average",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Days promised"
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "delivery_late_rate_by_month",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "delivered_orders",
+                  "fields": [
+                    {
+                      "name": "monthly(purchase_date)",
+                      "expression": "DATE_TRUNC(\"MONTH\", `purchase_date`)"
+                    },
+                    {
+                      "name": "avg(late_order)",
+                      "expression": "AVG(`late_order`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "monthly(purchase_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Purchase month"
+                },
+                "y": {
+                  "fieldName": "avg(late_order)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Late rate"
+                  },
+                  "displayName": "Late rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Late rate by month"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "delivery_days_by_month",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "delivered_orders",
+                  "fields": [
+                    {
+                      "name": "monthly(purchase_date)",
+                      "expression": "DATE_TRUNC(\"MONTH\", `purchase_date`)"
+                    },
+                    {
+                      "name": "avg(days_to_deliver)",
+                      "expression": "AVG(`days_to_deliver`)"
+                    },
+                    {
+                      "name": "avg(days_promised)",
+                      "expression": "AVG(`days_promised`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "monthly(purchase_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Purchase month"
+                },
+                "y": {
+                  "fields": [
+                    {
+                      "fieldName": "avg(days_to_deliver)",
+                      "displayName": "Days to deliver"
+                    },
+                    {
+                      "fieldName": "avg(days_promised)",
+                      "displayName": "Days promised"
+                    }
+                  ],
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Days, average"
+                  },
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Days to deliver against days promised"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "delivery_delay_distribution",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "delivered_orders",
+                  "fields": [
+                    {
+                      "name": "delay_days_capped",
+                      "expression": "`delay_days_capped`"
+                    },
+                    {
+                      "name": "delivery_outcome",
+                      "expression": "`delivery_outcome`"
+                    },
+                    {
+                      "name": "sum(measured_order)",
+                      "expression": "SUM(`measured_order`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "delay_days_capped",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Days after the estimated date (negative = early)"
+                  },
+                  "displayName": "Days late"
+                },
+                "y": {
+                  "fieldName": "sum(measured_order)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Orders"
+                  },
+                  "displayName": "Orders",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "delivery_outcome",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "legend": {
+                    "hide": false,
+                    "hideTitle": true,
+                    "position": "bottom"
+                  },
+                  "displayName": "Outcome"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Distribution of days late",
+                "showDescription": true,
+                "description": "The bars at -30 and 30 hold every order beyond them."
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 6,
+            "height": 7
+          }
+        },
+        {
+          "widget": {
+            "name": "delivery_late_rate_by_state",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "delivered_orders",
+                  "fields": [
+                    {
+                      "name": "customer_state",
+                      "expression": "`customer_state`"
+                    },
+                    {
+                      "name": "avg(late_order)",
+                      "expression": "AVG(`late_order`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "customer_state",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "y-reversed"
+                    }
+                  },
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "displayName": "Customer state"
+                },
+                "y": {
+                  "fieldName": "avg(late_order)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Late rate"
+                  },
+                  "displayName": "Late rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Late rate by customer state",
+                "showDescription": true,
+                "description": "States with few orders (RR, AP, AC) swing widely."
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 11,
+            "width": 6,
+            "height": 7
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    },
+    {
+      "name": "reviews",
+      "displayName": "Review scores",
+      "layout": [
+        {
+          "widget": {
+            "name": "reviews_intro",
+            "multilineTextboxSpec": {
+              "lines": [
+                "# Review scores\n",
+                "\n",
+                "Every order that has a review, whatever its status, by purchase date of the order. Scores run from 1 to 5; an order with several reviews counts once, with the one answered last."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "reviews_count",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "reviewed_orders",
+                  "fields": [
+                    {
+                      "name": "sum(reviewed_order)",
+                      "expression": "SUM(`reviewed_order`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(reviewed_order)",
+                  "displayName": "Orders with a review",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Reviewed orders"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "reviews_avg",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "reviewed_orders",
+                  "fields": [
+                    {
+                      "name": "avg(review_score)",
+                      "expression": "AVG(`review_score`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(review_score)",
+                  "displayName": "All reviewed orders",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Average score"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "reviews_avg_on_time",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "reviewed_orders",
+                  "fields": [
+                    {
+                      "name": "avg(review_score_on_time)",
+                      "expression": "AVG(`review_score_on_time`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(review_score_on_time)",
+                  "displayName": "Delivered on time or early",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Average score, on time"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "reviews_avg_late",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "reviewed_orders",
+                  "fields": [
+                    {
+                      "name": "avg(review_score_late)",
+                      "expression": "AVG(`review_score_late`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(review_score_late)",
+                  "displayName": "Delivered late",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Average score, late"
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "reviews_distribution",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "reviewed_orders",
+                  "fields": [
+                    {
+                      "name": "review_score",
+                      "expression": "`review_score`"
+                    },
+                    {
+                      "name": "sum(reviewed_order)",
+                      "expression": "SUM(`reviewed_order`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "review_score",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "axis": {
+                    "title": "Review score"
+                  },
+                  "displayName": "Review score"
+                },
+                "y": {
+                  "fieldName": "sum(reviewed_order)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Orders"
+                  },
+                  "displayName": "Orders",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                },
+                "label": {
+                  "show": true
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Orders by review score"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "reviews_avg_by_month",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "reviewed_orders",
+                  "fields": [
+                    {
+                      "name": "monthly(purchase_date)",
+                      "expression": "DATE_TRUNC(\"MONTH\", `purchase_date`)"
+                    },
+                    {
+                      "name": "avg(review_score)",
+                      "expression": "AVG(`review_score`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "monthly(purchase_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Purchase month"
+                },
+                "y": {
+                  "fieldName": "avg(review_score)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Average score"
+                  },
+                  "displayName": "Average score",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Average score by purchase month"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "reviews_avg_by_outcome",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "reviewed_orders",
+                  "fields": [
+                    {
+                      "name": "delivery_outcome",
+                      "expression": "`delivery_outcome`"
+                    },
+                    {
+                      "name": "avg(review_score)",
+                      "expression": "AVG(`review_score`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "delivery_outcome",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "displayName": "Delivery outcome"
+                },
+                "y": {
+                  "fieldName": "avg(review_score)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Average score"
+                  },
+                  "displayName": "Average score",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 2
+                    }
+                  }
+                },
+                "label": {
+                  "show": true
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Average score by delivery outcome",
+                "showDescription": true,
+                "description": "Not delivered: canceled, unavailable or still on its way."
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 4,
+            "height": 7
+          }
+        },
+        {
+          "widget": {
+            "name": "reviews_avg_by_delay",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "delivered_orders",
+                  "fields": [
+                    {
+                      "name": "delay_days_capped",
+                      "expression": "`delay_days_capped`"
+                    },
+                    {
+                      "name": "avg(review_score)",
+                      "expression": "AVG(`review_score`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "delay_days_capped",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Days after the estimated date (negative = early)"
+                  },
+                  "displayName": "Days late"
+                },
+                "y": {
+                  "fieldName": "avg(review_score)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "title": "Average score"
+                  },
+                  "displayName": "Average score",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Average score by days late",
+                "showDescription": true,
+                "description": "Delivered orders only. The points at -30 and 30 hold every order beyond them."
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 11,
+            "width": 8,
+            "height": 7
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    },
+    {
+      "name": "filters",
+      "displayName": "Filters",
+      "layout": [
+        {
+          "widget": {
+            "name": "f_purchase_date",
+            "queries": [
+              {
+                "name": "f_purchase_date_sales_orders",
+                "query": {
+                  "datasetName": "sales_orders",
+                  "fields": [
+                    {
+                      "name": "purchase_date",
+                      "expression": "`purchase_date`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "f_purchase_date_delivered_orders",
+                "query": {
+                  "datasetName": "delivered_orders",
+                  "fields": [
+                    {
+                      "name": "purchase_date",
+                      "expression": "`purchase_date`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "f_purchase_date_reviewed_orders",
+                "query": {
+                  "datasetName": "reviewed_orders",
+                  "fields": [
+                    {
+                      "name": "purchase_date",
+                      "expression": "`purchase_date`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "f_purchase_date_sales_by_category",
+                "query": {
+                  "datasetName": "sales_by_category",
+                  "fields": [
+                    {
+                      "name": "purchase_date",
+                      "expression": "`purchase_date`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-date-range-picker",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "purchase_date",
+                    "displayName": "Purchase date",
+                    "queryName": "f_purchase_date_sales_orders"
+                  },
+                  {
+                    "fieldName": "purchase_date",
+                    "displayName": "Purchase date",
+                    "queryName": "f_purchase_date_delivered_orders"
+                  },
+                  {
+                    "fieldName": "purchase_date",
+                    "displayName": "Purchase date",
+                    "queryName": "f_purchase_date_reviewed_orders"
+                  },
+                  {
+                    "fieldName": "purchase_date",
+                    "displayName": "Purchase date",
+                    "queryName": "f_purchase_date_sales_by_category"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Purchase date"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 3,
+            "height": 1
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+      "layoutVersion": "GRID_V1"
+    }
+  ]
+}

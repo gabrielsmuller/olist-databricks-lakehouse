@@ -623,7 +623,7 @@ What this phase added so the site is worth opening:
 - descriptions for the 16 macros and generic tests
   ([macros/_macros.yml](../macros/_macros.yml)) and the 8 singular tests
   ([tests/_singular_tests.yml](../tests/_singular_tests.yml)), which had none;
-- an **exposure** for the planned dashboard
+- an **exposure** for the dashboard
   ([models/marts/_exposures.yml](../models/marts/_exposures.yml)), so the lineage graph
   ends at the thing the data is for.
 

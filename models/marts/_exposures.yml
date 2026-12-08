@@ -13,29 +13,38 @@ version: 2
 #   3. Selective builds: `dbt build --select +exposure:olist_sales_dashboard`
 #      builds and tests exactly what the dashboard needs.
 #
-# The dashboard itself is Phase 7 and does not exist yet, hence
-# `maturity: low` and no url. The three pages below are the ones the plan
-# lists; when the dashboard is built, add its url and check depends_on
-# against the tables its queries really read.
+# dbt does not read the dashboard, so `depends_on` is kept in step by hand:
+# it lists the tables named in dashboards/queries/*.sql and nothing else.
+# When a query starts reading another model, add it here.
+#
+# There is no `url` on purpose. A dashboard's address contains the workspace
+# host, and nothing that identifies the workspace is committed. The
+# dashboard is found in the workspace by its name, the `label` below.
+#
+# `maturity: medium`: the dashboard exists, is defined as code in
+# dashboards/ and its numbers are reconciled with gold (docs/DASHBOARD.md),
+# but it is deployed as a draft and has no consumers yet.
 
 exposures:
   - name: olist_sales_dashboard
-    label: Olist sales dashboard
+    label: "Olist: sales, delivery and reviews"
     type: dashboard
-    maturity: low
+    maturity: medium
     description: >
-      Planned Databricks AI/BI dashboard (Phase 7) with three pages: sales
-      by month (order value, orders, average order value), delivery
-      performance (days to deliver, late rate, delay by state) and review
-      scores (average score, score against delivery delay). The order-level
-      pages read obt_orders; breakdowns by product category and seller state
-      read fct_order_items with the dimensions.
+      Databricks AI/BI dashboard, defined in dashboards/olist_sales.lvdash.json
+      and deployed with scripts/deploy_dashboard.py. Three pages, one date
+      filter on the purchase date. Sales: revenue (item prices plus freight),
+      orders and average order value of orders that are not canceled or
+      unavailable and have items, by month, product category and customer
+      state. Delivery delays: late rate, days to deliver and the distribution
+      of days late, for delivered orders with a delivery date. Review scores:
+      distribution, average by month, and score against delivery delay, for
+      every reviewed order. Order-level numbers read obt_orders; the product
+      category chart reads fct_order_items joined to dim_product on the
+      version key. Definitions and reconciliation are in docs/DASHBOARD.md.
     depends_on:
       - ref('obt_orders')
       - ref('fct_order_items')
       - ref('dim_product')
-      - ref('dim_seller')
-      - ref('dim_customer')
-      - ref('dim_date')
     owner:
       name: Project owner

@@ -384,6 +384,17 @@ add to a restricted token. If `deploy_job.py` is refused, the error message name
 missing scope: generate a new token that includes it (step 4), or one with no scope
 restriction.
 
+## 12. Deploy the dashboard
+
+- [ ] After the job's first run has built `gold`, run
+      `python scripts\deploy_dashboard.py`. It creates the dashboard as a draft in
+      your home folder, from the files in `dashboards/`.
+- [ ] Open **Dashboards** in the workspace and look at it.
+      [DASHBOARD.md](DASHBOARD.md#draft-published-shared) explains publishing and
+      sharing, which the script never does.
+
+Listing, creating, updating and trashing a dashboard worked with the same token.
+
 ---
 
 ## What to report back
