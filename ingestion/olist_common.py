@@ -1,7 +1,10 @@
 """Shared pieces for the bronze ingestion scripts.
 
-Everything that talks to Databricks lives here, so the two scripts
-(load_bronze.py and simulate_changes.py) only describe *what* to load.
+Everything that talks to Databricks from a PC lives here, so the scripts
+that run there (load_bronze.py, simulate_changes.py, stage_upstream.py) only
+describe *what* to move. land_next_month.py, which runs inside a Databricks
+job, imports the constants and the COPY INTO statement from here and
+nothing else: it has Spark and needs no connection of its own.
 
 Two different Databricks interfaces are used, because each does one job well:
 
@@ -217,7 +220,7 @@ class Lakehouse:
         # other credentials it might find on the machine.
         self._workspace = WorkspaceClient(host=f"https://{host}", token=token, auth_type="pat")
         self._files = self._workspace.files
-        # The SQL connection is opened on first use (see _sql_cursor): opening
+        # The SQL connection is opened on first use (in run(), below): opening
         # it starts the warehouse, and a script that only moves files
         # (stage_upstream.py) has no need to.
         self._connect = lambda: sql.connect(

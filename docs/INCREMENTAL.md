@@ -10,19 +10,24 @@ of test (unit and data), source freshness now that data lands again, and the doc
 
 ## Run it
 
-Land a month, then build:
+Since Phase 6 a scheduled Databricks job lands each month and builds `prod`
+([AUTOMATION.md](AUTOMATION.md)); 2018-07 was landed that way. By hand, on `dev`, the
+same two steps are: land a month, then build.
 
 ```powershell
 . .\scripts\load-env.ps1
 ```
 
 ```powershell
-python ingestion\load_bronze.py --from 2018-07 --through 2018-07 --skip-dimensions
+python ingestion\load_bronze.py --from 2018-08 --through 2018-08 --skip-dimensions
 ```
 
 ```powershell
 dbt build
 ```
+
+Landing from the PC takes that month away from the job, which will find it in bronze
+and move on to the next; see [BRONZE.md](BRONZE.md#run-it).
 
 Other commands this page refers to:
 
@@ -657,6 +662,13 @@ are the real ones and `root_path` is the runner's checkout folder, and publish o
 `DO_NOT_TRACK=1` (or `send_anonymous_usage_stats: false`) keeps `user_id` out.
 
 ## What Phase 6 needs to know
+
+> Phase 6 has since been built, and this section is kept as the brief it was written
+> to be. What was done with it, and where it differs, is in
+> [AUTOMATION.md](AUTOMATION.md). Two differences matter: the job **stops** when a
+> landing fails and does not build on a partial month (point 1 below allowed the
+> build to run), and 2018-07 has been landed, by the job, so the months still to come
+> are 2018-08 to 2018-10.
 
 **Order of operations for a scheduled run.** One landing per run, then one build:
 

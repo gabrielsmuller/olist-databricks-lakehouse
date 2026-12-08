@@ -54,7 +54,9 @@ macros:
     description: >
       An operation: drops the three schemas a `ci` build created
       (<prefix>_silver, _gold, _snapshots). Refuses to run on any other
-      target.
+      target, and any prefix that is not `ci` or `verify` optionally followed
+      by _parts of lower-case letters and digits. With `--args '{dry_run:
+      true}'` it only prints what it would drop.
   - name: test_one_load_per_source_file
     description: >
       Generic test. Every bronze file must have been loaded by exactly one

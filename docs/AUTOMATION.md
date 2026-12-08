@@ -154,23 +154,46 @@ the two cannot disagree later. The `COPY INTO` statement is also shared: one fun
 both.
 
 **How the task decides what to land.** There is no stored "last month landed". On
-every run the script reads the manifest (months, files, row counts), reads from bronze
-which files are already loaded (`_source_file`), and takes the **earliest staged month
-that still has a file missing**. That makes a repeated run safe in both directions:
+every run the script reads the manifest (months, files, row counts) and counts, per
+file, the rows bronze holds (`_source_file`). Then, in this order:
+
+1. **Is bronze sound?** Every staged file that is already in bronze must have exactly
+   the manifest's row count. If one does not, the run fails there: nothing is loaded,
+   the build does not run, and every later run fails the same way until a person has
+   resolved it ([BRONZE.md](BRONZE.md#redoing-a-table)). The script never tries to
+   repair a bad file by loading it again.
+2. **Which month?** The earliest staged month that still has a file missing from
+   bronze.
+3. **Is that month whole?** All of its files that still have to be loaded must be in
+   the `upstream` volume with the manifest's size, checked before the first is loaded.
+4. **Load**, in the order orders, items, payments, reviews. After each file the rows
+   in bronze are counted again; at the first file that does not match, the script
+   stops, and the remaining tables of the month are not loaded.
 
 | Situation | What the next run does |
 |-----------|------------------------|
 | The last run failed after loading orders, before items | The month still has files missing: the **same** month is picked and finished. Nothing is skipped |
+| A file was loaded with the wrong number of rows | Step 1 fails, on this run and on every later one. No further month lands on top of a bad one |
 | The last run loaded the month and then `dbt build` failed | Every file of that month is in bronze, so the next month is picked. The build runs again and the fact catches up on both |
 | A file is asked for twice | The script leaves a loaded file alone, and `COPY INTO` keeps its own list of loaded file paths per table and skips them. Nothing is loaded twice |
 | No staged month is left | The task prints so and succeeds; the run only builds |
+| The manifest is missing or unreadable | The task fails. A job that is asked to land must know what exists; to build only, use `land` = `none` |
+| The month was landed from the PC with `load_bronze.py` | Its files are in bronze with the manifest's counts (both programs produce the same files), so the job treats it as landed and moves to the next month. Harmless, but do not do it while a run is in progress |
 
-One month per run, always, tables in the order orders, items, payments, reviews. After
-each file the script compares the rows in bronze with the manifest's count and fails
-the run if they differ.
+**One month per run.** The script lands at most one month each time it is started.
+The job makes that "per run" by never retrying the landing task: `max_retries: 0`,
+and `disable_auto_optimization: true`, which switches off the retry serverless
+compute otherwise does by itself (seen on the job's first run: one failure, two
+attempts). Without both, a failure that came after the month's last load would be
+retried, the retry would find the month complete and land the next one inside the
+same run.
 
-Note the second row: after a failed build the next run lands another month. If you
+Note the third row: after a failed build the next run lands another month. If you
 want the build fixed first, start a run with `land` set to `none`.
+
+The decision in steps 1 and 2 is a plain function of two dictionaries and has unit
+tests ([test_land_next_month.py](../ingestion/test_land_next_month.py)), which CI runs.
+Steps 3 and 4 only run inside a job.
 
 **Checked on a scratch table**, before the job touched bronze: `COPY INTO` through
 `spark.sql` on serverless works; it writes `_source_file` in the same form the
@@ -185,7 +208,8 @@ way to end a Python program. A Databricks Python task runs the file inside IPyth
 where even `sys.exit(0)` surfaces as a `SystemExit` exception, and the task was marked
 failed although it had printed "nothing landed" and done nothing wrong. The dbt task
 was skipped (`UPSTREAM_FAILED`) and Databricks retried the landing task once by
-itself. The script now exits only with a non-zero code and otherwise simply ends.
+itself, which is how the automatic retry came to light. The script now exits only
+with a non-zero code and otherwise simply ends.
 
 ### Parameters: three ways to run
 
@@ -199,15 +223,26 @@ itself. The script now exits only with a non-zero code and otherwise simply ends
 python scripts\deploy_job.py --run plan
 ```
 
-deploys, starts one run with that value, waits, and prints each task's last lines. In
-the UI the same is **Run now with different parameters**.
+deploys, starts one run with that value, waits, and prints each task's last lines
+(with ids blanked). Without `--branch` the job keeps the branch it has, so this is
+safe to type at any time. In the UI the same is **Run now with different
+parameters**.
 
 ### Schedule, concurrency, failures
 
 - **Schedule: 09:00 UTC every Monday.** A newly created job starts **paused**;
   `deploy_job.py --unpause` switches the schedule on and `--pause` off. A deploy with
   neither flag leaves it as it is, so redeploying or using `--run` never changes it
-  by accident. The failure e-mail is kept the same way. Weekly, not daily: three months are left to land, each run costs a
+  by accident. The branch and the failure e-mail are kept the same way.
+- **The schedule only runs `main`.** The script refuses any deploy that would leave
+  the schedule on while the job follows another branch. A feature branch is for runs
+  started by hand.
+- **A build elsewhere during the Monday run can read half a month.** Bronze is shared
+  by every target. A CI build or a local `dbt build` that happens to run while the job
+  is between two of its four loads sees orders without their items or payments. Its
+  fact and `obt_orders` are still consistent with what it read, and
+  `bronze__order_months_are_complete` warns (a warning, not a failure). Running it
+  again after the job has finished gives the complete month. Weekly, not daily: three months are left to land, each run costs a
   few minutes of the warehouse, and Free Edition stops all compute for the day when
   its quota is used up.
 - **`max_concurrent_runs: 1`, with queueing.** The incremental fact's high-water marks
@@ -286,8 +321,14 @@ This sequence was run on 8 December; the results are under
 5. The verify script rebuilds the fact from scratch in throwaway schemas and compares
    it with `gold.fct_order_items`, row by row. It must report 0 differences.
 
-After the pull request is merged, deploy once more without `--branch` (the job then
-follows `main`) and add `--unpause`.
+The commands name the branch because, before the merge, `main` does not have the
+job's files. After the pull request is merged:
+
+```powershell
+python scripts\deploy_job.py --branch main --unpause
+```
+
+It prints that the branch changes, and starts the schedule.
 
 ## CI on pull requests
 
@@ -297,8 +338,8 @@ follows `main`) and add `--unpause`.
 
 | Job (check name) | Needs | Does |
 |------------------|-------|------|
-| **Parse and lint** | Nothing | `dbt parse`, `sqlfluff lint`, compiles the Python scripts. Unchanged from Phase 1, name included |
-| **Build on warehouse** (new) | The four secrets | `dbt build --target ci` twice into `ci_pr<number>_silver`, `_gold`, `_snapshots`, then drops them |
+| **Parse and lint** | Nothing | `dbt parse`, `sqlfluff lint`, compiles the Python scripts, runs the landing task's unit tests. Same check name as since Phase 1 |
+| **Build on warehouse** (new) | Three secrets and one variable | `dbt build --target ci` twice into `ci_pr<number>_silver`, `_gold`, `_snapshots`, then drops them |
 
 **CI for data** differs from CI for application code in one way: the tests need the
 data. A unit test runs on rows written in YAML, but the 367 data tests check the real
@@ -322,20 +363,31 @@ covered by unit tests.
   while building code a stranger wrote, which is how tokens get stolen.
 - **Forks skip the warehouse job** (a job-level `if` comparing the head repository
   with this one). They still get Parse and lint.
-- **A repository without the secrets stays green.** Secrets cannot be read in a
-  job-level `if`, so the first step checks them and every later step is conditional on
-  it; when they are missing the job passes with a warning annotation. A green
-  "Build on warehouse" therefore means "built and tested" only if the log shows the
-  build steps ran. The same covers Dependabot pull requests, which get no secrets.
-- **No cancelling, one build per pull request at a time.** A second push waits for
-  the first run, cleanup included. Cancelling half-way would let the new run build in
-  schemas the old one is still dropping.
+- **A repository without the settings stays green; a half-configured one fails.**
+  Secrets cannot be read in a job-level `if`, so the first step counts them. With none
+  set the job passes with a warning annotation and builds nothing; that also covers
+  Dependabot pull requests, which get no secrets. With one to three of the four set it
+  fails, because that can only be a mistake. A green "Build on warehouse" therefore
+  means "built and tested" only if the log shows the build steps ran.
+- **Secrets reach only the steps that need them.** The host, HTTP path and token are
+  in the `env` of the dbt steps, not of the whole job. The steps that run other
+  people's code (the checkout and setup actions, `pip install`, `dbt deps`) never see
+  them.
+- **No cancelling of a running build, one build per pull request at a time.** A push
+  made during a build waits for it, cleanup included. GitHub keeps one waiting run per
+  group: of several pushes made meanwhile, only the newest runs afterwards. Cancelling
+  half-way would let the new run build in schemas the old one is still dropping.
 - **Cleanup three times over.** Leftover schemas are dropped before the build (so the
   first run really starts empty), after it under `if: always()` (so a red build leaves
   nothing), and when the pull request closes
   ([ci-cleanup.yml](../.github/workflows/ci-cleanup.yml), for runs that died before
   their own cleanup). The macro behind all three,
-  [drop_ci_schemas](../macros/drop_ci_schemas.sql), refuses any target but `ci`.
+  [drop_ci_schemas](../macros/drop_ci_schemas.sql), refuses any target but `ci` and
+  any prefix that is not `ci...` or `verify...`. One gap, not tested: GitHub does not
+  start `pull_request` workflows for a pull request that has merge conflicts, so one
+  closed in that state may keep its schemas. They are dropped by the next run that
+  uses the same number (none will) or by hand:
+  `$env:DBT_CI_SCHEMA='ci_pr<number>'; dbt run-operation drop_ci_schemas --target ci`.
 - **Timeout 30 minutes.** Two builds took 288 and 242 seconds from the PC in the
   pre-flight.
 - **Nothing is uploaded.** `logs/` and `target/` hold compiled SQL with the catalog
@@ -361,9 +413,9 @@ that, and the workflow handles both:
 - the workspace id, which is in no secret: every dbt command is piped through `sed`,
   which blanks any run of 12 or more digits.
 
-`dbt debug` prints the host and HTTP path by design and is never run in CI. With
-`DATABRICKS_CATALOG` stored as a secret, the catalog name also shows as `***` in the
-log; that is harmless, if odd to read.
+`dbt debug` prints the host and HTTP path by design and is never run in CI. The
+catalog name is a repository *variable*, not a secret: it is not sensitive, and as a
+secret GitHub would replace it with `***` in every log line that names a table.
 
 A successful build's output was not searched the same way on GitHub itself, since the
 warehouse job has not run there yet. Locally it names schemas, models and tests only.
@@ -371,10 +423,10 @@ warehouse job has not run there yet. Locally it names schemas, models and tests 
 ### The secrets
 
 Set by the repository owner under **Settings > Secrets and variables > Actions**
-([SETUP.md](SETUP.md#10-add-the-github-actions-secrets)): `DATABRICKS_HOST`,
-`DATABRICKS_HTTP_PATH`, `DATABRICKS_CATALOG`, `DATABRICKS_TOKEN`. CI reaches the
-warehouse with a personal access token, because it runs outside Databricks; the
-scheduled job, which runs inside, needs none.
+([SETUP.md](SETUP.md#10-add-the-github-actions-secrets)): three secrets,
+`DATABRICKS_HOST`, `DATABRICKS_HTTP_PATH` and `DATABRICKS_TOKEN`, and one variable,
+`DATABRICKS_CATALOG`. CI reaches the warehouse with a personal access token, because
+it runs outside Databricks; the scheduled job, which runs inside, needs none.
 
 ### Slim CI: a next step, with its groundwork checked
 
@@ -498,8 +550,10 @@ nothing, as designed); the leftover `ci_preflight_*` and scratch schemas dropped
   Actions log for the host or ids.
 - **A scheduled run.** All runs were started by hand; the schedule is paused until the
   pull request is merged, because the job would otherwise keep following this branch.
-- **A landing that fails half-way, on the job.** The recovery logic was checked on a
-  made-up manifest, not by breaking a real run.
+- **A landing that fails half-way, or loads a wrong count, on the job.** The decision
+  logic has unit tests; no real run was broken to see it. Whether
+  `disable_auto_optimization` really stops the automatic retry is reported under
+  "Run" above.
 - **The months 2018-08 to 2018-10**, including 2018-10 with no items file.
 - **`load_bronze.py` loading through the warehouse** since `olist_common.py` was
   changed (the SQL connection now opens on first use, and the `COPY INTO` text moved

@@ -319,23 +319,48 @@ and how to land the remaining months later.
 ## 10. Add the GitHub Actions secrets
 
 CI builds every pull request on your warehouse ([AUTOMATION.md](AUTOMATION.md#ci-on-pull-requests)),
-and for that GitHub needs the same four values as your `.env`.
+and for that GitHub needs the same four values as your `.env`: three as **secrets**
+and the catalog name, which is not sensitive, as a **variable**.
 
-- [ ] In the repository on GitHub: **Settings > Secrets and variables > Actions >
-      New repository secret**. Add four secrets, one at a time, with exactly these names:
+- [ ] In the repository on GitHub: **Settings > Secrets and variables > Actions**.
+      On the **Secrets** tab, **New repository secret**, three times:
 
 | Secret | Value |
 |--------|-------|
 | `DATABRICKS_HOST` | Server hostname, no `https://` (step 3) |
 | `DATABRICKS_HTTP_PATH` | HTTP path (step 3) |
-| `DATABRICKS_CATALOG` | Catalog name (step 2) |
 | `DATABRICKS_TOKEN` | A personal access token (step 4) |
+
+- [ ] On the **Variables** tab, **New repository variable**: `DATABRICKS_CATALOG`, with
+      the catalog name (step 2), for example `workspace`.
+
+The same from a terminal, with the GitHub CLI. Each `gh secret set` asks for the value
+and does not show it; nothing is written to your shell history:
+
+```powershell
+gh secret set DATABRICKS_HOST
+```
+
+```powershell
+gh secret set DATABRICKS_HTTP_PATH
+```
+
+```powershell
+gh secret set DATABRICKS_TOKEN
+```
+
+```powershell
+gh variable set DATABRICKS_CATALOG --body workspace
+```
+
+Set all four. With none, the warehouse job is skipped with a warning; with only some,
+it fails and says how many it found.
 
 - [ ] Prefer a **second token** made only for CI (name it `github-actions`), so that
       it can be revoked without breaking local work. It needs the `sql` scope at its
       write level and nothing else: CI only runs SQL.
 - [ ] Open or update a pull request and check that the **Build on warehouse** job ran
-      its build steps. Until the secrets exist that job passes with a warning and
+      its build steps. Until the settings exist that job passes with a warning and
       builds nothing.
 
 A secret can be replaced but never read back, by you or by anyone else. GitHub hides
