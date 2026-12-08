@@ -310,7 +310,22 @@ The GitHub Actions secrets come last, in [step 10](#10-add-the-github-actions-se
 python ingestion\load_bronze.py --through 2018-05
 ```
 
-It creates the `bronze` schema and a landing volume, uploads the CSVs, loads them into
+- [ ] Then apply the two batches of simulated seller and product changes:
+
+```powershell
+python ingestion\simulate_changes.py --batch 1
+```
+
+```powershell
+python ingestion\simulate_changes.py --batch 2
+```
+
+They are not optional. The project's seed of effective dates
+(`seeds/change_batches.csv`) lists batches 1 and 2, and a test that fails the build
+checks that bronze and the seed hold the same batches, so `dbt build` on a workspace
+without them stops at that test.
+
+The loader creates the `bronze` schema and a landing volume, uploads the CSVs, loads them into
 Delta tables and checks the row counts. This is the first step that writes to the
 workspace, so it is also the real test of the token's scopes (step 4).
 [BRONZE.md](BRONZE.md) explains what it does, why the orders arrive in monthly slices,

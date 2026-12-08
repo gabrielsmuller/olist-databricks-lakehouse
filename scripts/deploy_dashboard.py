@@ -2,6 +2,7 @@
 
     . .\\scripts\\load-env.ps1
     python scripts\\deploy_dashboard.py            # create or update the draft, then compare
+    python scripts\\deploy_dashboard.py --overwrite  # the same, discarding edits made in the UI
     python scripts\\deploy_dashboard.py --check    # compare the workspace draft with the repo
     python scripts\\deploy_dashboard.py --sync     # copy the .sql files into the JSON, offline
     python scripts\\deploy_dashboard.py --pull     # bring edits made in the UI back into the repo
@@ -13,10 +14,16 @@ sends that file to the workspace as the dashboard's DRAFT. It runs no query:
 the queries run on the SQL warehouse when someone opens the dashboard.
 
 The script is safe to repeat. It looks for a dashboard with the name below:
-if there is one, its draft is overwritten with the file (edits made in the UI
-since the last deploy are lost; use --pull first to keep them), otherwise it
-is created in your home folder. It refuses to guess if two dashboards have
-the name. It never publishes and never changes who can see the dashboard:
+if there is one, its draft is replaced with the file, otherwise it is created
+in your home folder. It refuses to guess if two dashboards have the name.
+
+EDITS MADE IN THE UI ARE NOT SILENTLY LOST. After each deploy the script
+notes, in a small file git ignores (dashboards/.last_deployed), a fingerprint
+of what it sent. Before the next deploy it reads the workspace draft: if the
+draft is neither what was last sent nor what the repository holds now,
+somebody edited it in the UI, and the script stops. Keep the edits with
+--pull, or discard them with --overwrite. On a machine with no such note
+(a fresh clone) any draft that differs from the repository counts as edited. It never publishes and never changes who can see the dashboard:
 those stay decisions made in the UI (docs/DASHBOARD.md says which clicks).
 
 THE QUERIES LIVE TWICE, AND THE SCRIPT KEEPS THEM EQUAL. The JSON holds each
@@ -28,10 +35,15 @@ request is what reaches the workspace.
 
 The queries name tables as `gold.<table>`, with no catalog. The catalog comes
 from DATABRICKS_CATALOG and is given to the API as the datasets' default
-catalog, so no catalog name is fixed in the file.
+catalog, so no catalog name is fixed in the file. The script checks the
+table names with a plain text search after `from` and `join`. That catches
+the honest mistake (a query pointed at silver); it is not a SQL parser and
+does not see, for instance, tables joined with a comma.
 
 Credentials come from the same environment variables as everything else
-(DATABRICKS_HOST, DATABRICKS_TOKEN, DATABRICKS_CATALOG). Nothing that
+(DATABRICKS_HOST, DATABRICKS_HTTP_PATH, DATABRICKS_TOKEN, DATABRICKS_CATALOG).
+The warehouse the dashboard runs on is the one in DATABRICKS_HTTP_PATH, the
+same one dbt uses. Nothing that
 identifies the workspace is printed: not the host, not the dashboard's id or
 URL, not its folder (which contains the owner's user name).
 """
@@ -39,6 +51,7 @@ URL, not its folder (which contains the owner's user name).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -48,6 +61,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 DASHBOARD_FILE = REPO / "dashboards" / "olist_sales.lvdash.json"
 QUERY_DIR = REPO / "dashboards" / "queries"
+# Fingerprint of the definition this machine last sent. Ignored by git.
+STATE_FILE = REPO / "dashboards" / ".last_deployed"
 
 # The dashboard's name in the workspace. The script finds the dashboard by
 # this name, so renaming it here creates a second dashboard.
@@ -104,7 +119,9 @@ def load_definition(sync: bool = False) -> dict:
     for dataset in definition["datasets"]:
         sql = (QUERY_DIR / f"{dataset['name']}.sql").read_text(encoding="utf-8")
         # Comments may mention other layers; only the SQL itself is checked.
-        code = re.sub(r"--[^\n]*", "", sql)
+        code = re.sub(r"--[^\n]*", "", sql).replace("`", "")
+        # `extract(year from some_date)` has a `from` that names no table.
+        code = re.sub(r"\bextract\s*\([^)]*\)", "", code, flags=re.IGNORECASE)
         tables = re.findall(r"\b(?:from|join)\s+([A-Za-z_][\w.]*)", code, flags=re.IGNORECASE)
         ctes = set(re.findall(r"\b(\w+)\s+as\s*\(", code, flags=re.IGNORECASE))
         wrong = [table for table in tables
@@ -125,13 +142,32 @@ def load_definition(sync: bool = False) -> dict:
     elif sync:
         print("Nothing to sync: the JSON already holds the .sql files.")
 
-    # Every widget must draw a dataset that exists.
+    # Every widget must draw a dataset that exists, columns that the dataset's
+    # SQL mentions, and fields that its own query defines. The column check
+    # is a word search in the SQL text: it catches a renamed or misspelt
+    # column without running anything.
+    sql_words = {dataset["name"]: set(re.findall(r"\w+", "".join(dataset["queryLines"])))
+                 for dataset in definition["datasets"]}
     for page in definition.get("pages", []):
         for item in page.get("layout", []):
-            for query in item["widget"].get("queries", []):
-                if query["query"]["datasetName"] not in names:
-                    sys.exit(f"Widget {item['widget']['name']!r} reads dataset "
-                             f"{query['query']['datasetName']!r}, which is not defined.")
+            widget = item["widget"]
+            fields: set[str] = set()
+            for query in widget.get("queries", []):
+                dataset_name = query["query"]["datasetName"]
+                if dataset_name not in names:
+                    sys.exit(f"Widget {widget['name']!r} reads dataset {dataset_name!r}, "
+                             "which is not defined.")
+                for field in query["query"].get("fields", []):
+                    fields.add(field["name"])
+                    for column in re.findall(r"`([^`]+)`", field["expression"]):
+                        if column not in sql_words[dataset_name]:
+                            sys.exit(f"Widget {widget['name']!r} uses column {column!r}, which "
+                                     f"{dataset_name}.sql does not mention.")
+            drawn = set(re.findall(r'"fieldName": "([^"]+)"',
+                                   json.dumps(widget.get("spec", {}).get("encodings", {}))))
+            if drawn - fields:
+                sys.exit(f"Widget {widget['name']!r} draws {sorted(drawn - fields)}, which its "
+                         "query does not return.")
     return definition
 
 
@@ -153,6 +189,11 @@ def comparable(definition: dict) -> dict:
     return copy
 
 
+def fingerprint(definition: dict) -> str:
+    text = json.dumps(comparable(definition), sort_keys=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def summary(definition: dict) -> str:
     pages = definition.get("pages", [])
     widgets = sum(len(page.get("layout", [])) for page in pages)
@@ -171,6 +212,9 @@ def main() -> int:
                       help="Overwrite the JSON and the .sql files with the workspace draft.")
     mode.add_argument("--dry-run", action="store_true",
                       help="Read and validate the files; connect to nothing.")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Deploy even if the workspace draft was edited in the UI; "
+                             "those edits are lost.")
     args = parser.parse_args()
 
     if args.sync:
@@ -183,7 +227,9 @@ def main() -> int:
     host = require_env("DATABRICKS_HOST")
     token = require_env("DATABRICKS_TOKEN")
     catalog = require_env("DATABRICKS_CATALOG")
-    _hidden.append(host)
+    # The id of the warehouse dbt uses is the last part of its HTTP path.
+    warehouse_id = require_env("DATABRICKS_HTTP_PATH").rstrip("/").rsplit("/", 1)[-1]
+    _hidden.extend([host, warehouse_id])
 
     from databricks.sdk import WorkspaceClient
     from databricks.sdk.errors import NotFound
@@ -206,10 +252,17 @@ def main() -> int:
             if not current:
                 sys.exit(f"No dashboard named {DISPLAY_NAME!r} in the workspace.")
             definition = comparable(json.loads(current.serialized_dashboard))
+            odd = [d.get("name", "?") for d in definition.get("datasets", [])
+                   if not isinstance(d.get("queryLines"), list)]
+            if odd:
+                sys.exit(f"Nothing pulled: dataset(s) {odd} hold no SQL lines (a dataset built "
+                         "on a metric view or a table, for example). This script only "
+                         "handles datasets written as SQL.")
             for dataset in definition.get("datasets", []):
                 (QUERY_DIR / f"{dataset['name']}.sql").write_text(
                     "".join(dataset.get("queryLines", [])), encoding="utf-8", newline="\n")
             write_definition(definition)
+            STATE_FILE.write_text(fingerprint(definition) + "\n", encoding="utf-8")
             print(f"Pulled the workspace draft into the repository: {summary(definition)}. "
                   "Read the diff before committing; a dataset deleted in the UI leaves its "
                   ".sql file behind.")
@@ -218,14 +271,19 @@ def main() -> int:
         definition = load_definition()
 
         if not args.check:
-            # Free Edition has exactly one SQL warehouse. Looking its id up
-            # here keeps the id out of the repository.
-            warehouses = list(workspace.warehouses.list())
-            if len(warehouses) != 1:
-                sys.exit(f"Expected exactly one SQL warehouse, found {len(warehouses)}.")
+            if current and not args.overwrite:
+                # Was the draft edited in the UI since this script last sent it?
+                stored_now = fingerprint(json.loads(current.serialized_dashboard))
+                last_sent = (STATE_FILE.read_text(encoding="utf-8").strip()
+                             if STATE_FILE.exists() else None)
+                if stored_now not in (last_sent, fingerprint(definition)):
+                    sys.exit("Stopped, nothing changed: the workspace draft is not what this "
+                             "script last deployed from this machine, so it was probably "
+                             "edited in the UI. Keep those edits with --pull (then read the "
+                             "diff), or discard them with --overwrite.")
             body = Dashboard(display_name=DISPLAY_NAME,
                              serialized_dashboard=json.dumps(definition),
-                             warehouse_id=warehouses[0].id)
+                             warehouse_id=warehouse_id)
             if current:
                 # The etag makes the update fail, instead of overwriting, if
                 # someone saved the dashboard between the read above and now.
@@ -238,6 +296,9 @@ def main() -> int:
                 print(f"Created {DISPLAY_NAME!r} as a draft in your home folder: "
                       f"{summary(definition)}.")
             current = workspace.lakeview.get(current.dashboard_id)
+            # Note what is in the workspace now, for the next deploy's check.
+            STATE_FILE.write_text(
+                fingerprint(json.loads(current.serialized_dashboard)) + "\n", encoding="utf-8")
         elif not current:
             sys.exit(f"No dashboard named {DISPLAY_NAME!r} in the workspace. Deploy it first.")
 
@@ -245,8 +306,9 @@ def main() -> int:
         stored = comparable(json.loads(current.serialized_dashboard))
         if stored != comparable(definition):
             print("DIFFERENT: the workspace draft is not what the repository holds. Either it "
-                  "was edited in the UI (keep the edits with --pull, or deploy to discard "
-                  "them), or the workspace rewrote part of the file on saving.", file=sys.stderr)
+                  "was edited in the UI (keep the edits with --pull, or deploy with "
+                  "--overwrite to discard them), or the workspace rewrote part of the "
+                  "file on saving.", file=sys.stderr)
             return 1
         print("The workspace draft equals the committed definition.")
 

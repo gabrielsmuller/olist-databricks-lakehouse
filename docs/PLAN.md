@@ -126,7 +126,7 @@ Delivered in two pull requests:
 
 | PR | Delivers |
 |----|----------|
-| 8a: catalog and agent | A **metrics catalog**: a YAML file with, for each metric (net revenue, average order value, late-delivery rate, average review score and so on), its definition, formula, grain and the gold table it is computed from. The dashboard's definitions in [DASHBOARD.md](DASHBOARD.md#metric-definitions) are the starting point, so the agent and the dashboard cannot disagree on what "revenue" means. A **Python agent** using the OpenAI API with two tools: `run_sql`, which runs a read-only query on the gold schema through the SQL warehouse, and `search_docs`, which searches the dbt manifest (model and column descriptions) and the metrics catalog |
+| 8a: catalog and agent | A **metrics catalog**: a YAML file with, for each metric (revenue, average order value, late-delivery rate, average review score and so on), its definition, formula, grain and the gold table it is computed from. The dashboard's definitions in [DASHBOARD.md](DASHBOARD.md#metric-definitions) are the starting point, so the agent and the dashboard cannot disagree on what "revenue" means. A **Python agent** using the OpenAI API with two tools: `run_sql`, which runs a read-only query on the gold schema through the SQL warehouse, and `search_docs`, which searches the dbt manifest (model and column descriptions) and the metrics catalog |
 | 8b: evaluation | A set of 30 to 50 business questions, each with an answer verified by a SQL query on gold, and a script, run on demand, that puts the questions to the agent and reports accuracy, cost and latency |
 
 Decided by the owner:

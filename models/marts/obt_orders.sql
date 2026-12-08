@@ -20,9 +20,9 @@
 -- MISSING PARTS. Left joins from orders keep the orders that lack something;
 -- three flags say what an order has:
 --
---   has_items     false for 677 orders landed so far (775 in the full dataset)
+--   has_items     false for 775 orders in the full dataset
 --   has_payment   false for 1 order in the full dataset
---   has_review    false for 695 orders landed so far (768 in the full dataset)
+--   has_review    false for 768 orders in the full dataset
 --
 -- For an order without the part, COUNTS are 0 (it has zero items: that is a
 -- fact) and AMOUNTS and scores are null (there is no basket to value). The

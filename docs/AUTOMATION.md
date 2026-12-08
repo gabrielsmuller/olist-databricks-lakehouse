@@ -291,48 +291,60 @@ bronze holds a batch the merged seed does not know. Keep that window short.
 
 ### First deployment
 
-The order matters, because landing cannot be undone.
+The order matters, because landing cannot be undone. On a copy of your own, with
+bronze loaded through some month (`load_bronze.py --through 2018-05` in
+[SETUP.md](SETUP.md)):
 
 ```powershell
-python ingestion\stage_upstream.py --from 2018-07
+python ingestion\stage_upstream.py --from 2018-06
 ```
 
 ```powershell
-python scripts\deploy_job.py --branch phase-6-automation --run none
+python scripts\deploy_job.py --run none
 ```
 
 ```powershell
-python scripts\deploy_job.py --branch phase-6-automation --run plan
+python scripts\deploy_job.py --run plan
 ```
 
 ```powershell
-python scripts\deploy_job.py --branch phase-6-automation --run next
+python scripts\deploy_job.py --run next
 ```
 
 ```powershell
 .\scripts\verify-incremental.ps1 -IncrementalSchema gold
 ```
 
-This sequence was run on 8 December; the results are under
-[What was run](#what-was-run-and-what-was-not).
-
-1. Stage the months.
+1. Stage the months. **`--from` is the month right after your `--through`**
+   (2018-06 after `--through 2018-05`). The job lands what is staged and knows
+   nothing of a month that was never staged, so staging from a later month would
+   leave the months in between out of bronze for good, with no error anywhere
+   downstream. `stage_upstream.py` therefore refuses a `--from` whose preceding month
+   is neither landed nor staged.
 2. `--run none`: the first prod build, with nothing landed. It proves the dbt task,
    the profile and the `prod` schemas before anything irreversible. The fact is
    created in full; no `--full-refresh` is needed.
-3. `--run plan`: must name 2018-07 and four files.
-4. `--run next`: lands 2018-07 and builds. The fact's first incremental merge on prod.
+3. `--run plan`: must name the month you staged from, and its four files.
+4. `--run next`: lands that month and builds. The fact's first incremental merge on
+   prod.
 5. The verify script rebuilds the fact from scratch in throwaway schemas and compares
    it with `gold.fct_order_items`, row by row. It must report 0 differences.
 
-The commands name the branch because, before the merge, `main` does not have the
-job's files. After the pull request is merged:
+A new job follows `main` and is created with its schedule paused, so nothing lands
+until you say so. When the runs above are green, start the schedule:
 
 ```powershell
-python scripts\deploy_job.py --branch main --unpause
+python scripts\deploy_job.py --unpause
 ```
 
-It prints that the branch changes, and starts the schedule.
+**As it was run here** (8 December, results under
+[What was run](#what-was-run-and-what-was-not)): bronze held purchases through
+2018-06, so staging was `--from 2018-07`, and because the job's files were not on
+`main` before the pull request was merged, each `deploy_job.py` command also carried
+`--branch phase-6-automation`. After the merge, `--branch main --unpause` moved the
+job to `main` and started the schedule. The refusal of a gap in `stage_upstream.py`
+was added later (Phase 7): its month arithmetic has unit tests, and the refusal
+itself has not been triggered against a workspace.
 
 ## CI on pull requests
 

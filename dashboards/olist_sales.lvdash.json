@@ -197,7 +197,7 @@
               "lines": [
                 "# Sales\n",
                 "\n",
-                "Orders that were not canceled or unavailable and have at least one item, by purchase date. **Revenue** is item prices plus freight, in Brazilian reais (BRL). The first and the last months on the charts can be partial: see *Latest purchase date*."
+                "Orders that were not canceled or unavailable and have at least one item, by purchase date. **Revenue** is item prices plus freight, in Brazilian reais (BRL). The date filter opens on the months the source covers in full, from January 2017; clear it to see everything."
               ]
             }
           },
@@ -376,12 +376,16 @@
               "encodings": {
                 "value": {
                   "fieldName": "max(purchase_date)",
-                  "displayName": "Newest order in the selection"
+                  "displayName": "Purchase date of the newest sale",
+                  "format": {
+                    "type": "date",
+                    "date": "locale-short-month"
+                  }
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Latest purchase date"
+                "title": "Newest sale"
               }
             }
           },
@@ -750,7 +754,7 @@
               "lines": [
                 "# Delivery delays\n",
                 "\n",
-                "Orders that were delivered and have a delivery date, by purchase date. An order is **late** when it arrived on a day after the estimated delivery date shown to the customer. Orders still on their way are not counted, so the rate of the newest months can still rise."
+                "Orders that were delivered and have a delivery date, by purchase date. An order is **late** when it arrived on a day after the estimated delivery date shown to the customer. Orders still on their way are not counted, so the rate of the newest months can still rise. The date filter opens on January 2017 onwards: the months before it hold a handful of orders."
               ]
             }
           },
@@ -1066,13 +1070,6 @@
                   },
                   "axis": {
                     "title": "Days, average"
-                  },
-                  "format": {
-                    "type": "number-plain",
-                    "decimalPlaces": {
-                      "type": "exact",
-                      "places": 1
-                    }
                   }
                 }
               },
@@ -1149,7 +1146,17 @@
                 "color": {
                   "fieldName": "delivery_outcome",
                   "scale": {
-                    "type": "categorical"
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "Late",
+                        "color": "#E0795A"
+                      },
+                      {
+                        "value": "On time or early",
+                        "color": "#5CBE8A"
+                      }
+                    ]
                   },
                   "legend": {
                     "hide": false,
@@ -1261,7 +1268,7 @@
               "lines": [
                 "# Review scores\n",
                 "\n",
-                "Every order that has a review, whatever its status, by purchase date of the order. Scores run from 1 to 5; an order with several reviews counts once, with the one answered last."
+                "Every order that has a review, whatever its status, by purchase date of the order. Scores run from 1 to 5; an order with several reviews counts once, with the one answered last. The date filter opens on January 2017 onwards: the months before it hold a handful of orders."
               ]
             }
           },
@@ -1826,6 +1833,19 @@
                     "queryName": "f_purchase_date_sales_by_category"
                   }
                 ]
+              },
+              "selection": {
+                "defaultSelection": {
+                  "range": {
+                    "dataType": "DATE",
+                    "min": {
+                      "value": "2017-01-01"
+                    },
+                    "max": {
+                      "value": "2018-08-31"
+                    }
+                  }
+                }
               },
               "frame": {
                 "showTitle": true,

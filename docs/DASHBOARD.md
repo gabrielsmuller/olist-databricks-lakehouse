@@ -10,7 +10,7 @@ a script.
 > warehouse and every headline number was reconciled with gold
 > ([below](#reconciliation)). It has **not been seen rendered**: no browser session
 > was available to the build, so layout, number formats and the date filter are
-> unverified until the owner opens it. The list is under
+> unverified until the owner opens it ([the specific risks](#rendering-risks)). The list is under
 > [What was run](#what-was-run-and-what-was-not).
 
 ## The pieces
@@ -49,7 +49,8 @@ is "revenue by month": group the dataset by month, sum `sales_value`.
 **A filter narrows the datasets, before the widgets aggregate.** The date filter is
 attached to the `purchase_date` column of all four datasets, on a special page of
 type *global filters*, so it acts on every page at once. Because it removes rows
-before the aggregation, every number is recomputed for the chosen dates.
+before the aggregation, every number is recomputed for the chosen dates. The filter
+opens with a default range, explained under [Partial months](#partial-months).
 
 That last point decides how the datasets are written. A dataset that returned "late
 rate per month", already divided, could not be filtered correctly: the dashboard would
@@ -145,8 +146,8 @@ drops 8 more orders and no revenue.
 
 ### Partial months
 
-The dashboard hard-codes no date and no total: every figure comes from whatever gold
-holds. Gold holds what the scheduled job has landed, so **the pages change every
+No query and no metric hard-codes a date or a total: every figure comes from whatever
+gold holds. Gold holds what the scheduled job has landed, so **the pages change every
 Monday** until the last held-back month is in, and some months on the charts are
 thin for reasons that have nothing to do with the business:
 
@@ -159,10 +160,38 @@ thin for reasons that have nothing to do with the business:
 - **A month is "complete" only as of the extract.** Statuses, delivery dates and
   reviews are as the source knew them; nothing arrives later.
 
-The tile **Latest purchase date** on the sales page shows how far the data reaches, and
-the date filter is the tool for cutting the thin ends off (2017-01-01 to the end of
-the last full month). The cliff is shown, not hidden, on purpose: a rule such as "drop
-months under 100 orders" would be a hard-coded opinion inside the dataset.
+Thin months wreck the monthly *ratio* charts in particular. 2016-09 has one delivered
+order and it was late: a late rate of 100%, on the same axis as months of 7,000
+orders. 2016-12 is a single order. Left in, those points set the scale of four line
+charts and flatten everything that matters.
+
+**What was chosen: the date filter opens on a default range, 2017-01-01 to
+2018-08-31**, the months the source covers in full. It is a property of the filter
+widget (`selection.defaultSelection` in the JSON), not of any query. The viewer can
+widen or clear it, and then sees everything, thin months included. Each page's
+introduction says so.
+
+Why that does not contradict "nothing hard-coded":
+
+- The two dates describe **the source**, which is a finished export and will never
+  gain a month, not the state of the load. Nothing has to be edited as months land:
+  2018-08 appears inside the default range by itself on the Monday it lands, and
+  2018-09 and 2018-10 (16 and 4 orders) land outside it.
+- **No number depends on it.** The datasets return every order whatever the filter
+  says, and the reconciliation below holds with the filter cleared, with the default
+  range, and with another range.
+- The alternative inside the SQL, a `where` on the date or a rule such as "drop months
+  under 100 orders", would be an opinion nobody can switch off from the dashboard.
+
+The price: the tiles a viewer first sees are for the default range, not for all the
+data. 329 orders before 2017 are outside it (293 sales, 267 measured deliveries, 324
+reviews). The tile **Newest sale** on the sales page shows how far the selected data
+reaches; note that it is the newest *sale*, so it ignores canceled orders, and under
+the default range it cannot show a date after 2018-08-31.
+
+The default was written from the shape found in a dashboard exported from Databricks
+(a date-range filter with two fixed dates). Like the rest of the rendering, it has not
+been seen working.
 
 ### Other choices
 
@@ -182,10 +211,10 @@ months under 100 orders" would be a hard-coded opinion inside the dataset.
 
 | Page | Tiles | Charts |
 |------|-------|--------|
-| Sales | Revenue; orders; average order value; latest purchase date | Revenue by month; orders by month; average order value by month; revenue by product category; revenue by customer state |
+| Sales | Revenue; orders; average order value; newest sale | Revenue by month; orders by month; average order value by month; revenue by product category; revenue by customer state |
 | Delivery delays | Delivered orders; late rate; days to deliver; days promised | Late rate by month; days to deliver against days promised; distribution of days late; late rate by customer state |
 | Review scores | Reviewed orders; average score; average score on time; average score late | Orders by score; average score by month; average score by delivery outcome; average score by days late |
-| (Filters) | | Purchase date range, applied to all pages |
+| (Filters) | | Purchase date range, applied to all pages; opens on 2017-01-01 to 2018-08-31 |
 
 Twelve tiles, thirteen charts, one filter.
 
@@ -193,25 +222,33 @@ Twelve tiles, thirteen charts, one filter.
 
 Each headline number was computed twice on 8 December 2026, with gold holding
 purchases through **2018-07-31**: once as the dashboard does (the widget's aggregate
-over the dataset's query, the "Dashboard" column) and once with the plain query below,
-written against gold without looking at the dataset. **The numbers will differ after
-the next scheduled landing**; the queries will still agree with the tiles.
+over the dataset's query) and once with the plain query below, written against gold
+without looking at the dataset. In every row of both tables the two sides gave the
+same value, so one column is shown. **The numbers will differ after the next
+scheduled landing**; the queries will still agree with the tiles.
 
-| Tile | Dashboard | Plain SQL on gold | Query |
+| Tile | Filter cleared (all data) | As the dashboard opens (2017-01-01 to 2018-08-31) | Query |
 |------|----------:|------------------:|-------|
-| Revenue (BRL) | 14,738,387.06 | 14,738,387.06 | 1 |
-| Orders | 91,777 | 91,777 | 1 |
-| Average order value (BRL) | 160.59 | 160.59 | 1 |
-| Latest purchase date | 2018-07-31 | 2018-07-31 | 2 |
-| Revenue, all categories summed | 14,738,387.06 | 14,738,387.06 | 3 |
-| Delivered orders | 90,119 | 90,119 | 4 |
-| Late rate | 6.81% (0.06814) | 6.81% (6,141 late) | 4 |
-| Days to deliver | 12.84 | 12.84 | 4 |
-| Days promised | 24.98 | 24.98 | 4 |
-| Reviewed orders | 92,169 | 92,169 | 5 |
-| Average score | 4.075 | 4.075 | 5 |
-| Average score, on time | 4.283 | 4.283 (83,498 orders) | 6 |
-| Average score, late | 2.224 | 2.224 (5,996 orders) | 6 |
+| Revenue (BRL) | 14,738,387.06 | 14,686,733.23 | 1 |
+| Orders | 91,777 | 91,484 | 1 |
+| Average order value (BRL) | 160.59 | 160.54 | 1 |
+| Newest sale | 2018-07-31 | 2018-07-31 | 2 |
+| Revenue, all categories summed (from the fact) | 14,738,387.06 | 14,686,733.23 | 3 |
+| Delivered orders | 90,119 | 89,852 | 4 |
+| Late rate | 6.81% (6,141 late) | 6.83% (6,138 late) | 4 |
+| Days to deliver | 12.84 | 12.82 | 4 |
+| Days promised | 24.98 | 24.88 | 4 |
+| Reviewed orders | 92,169 | 91,845 | 5 |
+| Average score | 4.075 | 4.077 | 5 |
+| Average score, on time | 4.283 (83,498 orders) | 4.284 (83,237) | 6 |
+| Average score, late | 2.224 (5,996 orders) | 2.224 (5,993) | 6 |
+
+The queries below are the "filter cleared" form. For the second column, add
+`and purchase_date between '2017-01-01' and '2018-08-31'` to each `where`.
+
+The **Revenue** tile shows an abbreviated figure (about R$14.74M with the filter
+cleared, if the format renders as intended); the exact value is in the tooltip and in
+query 1.
 
 The third line is the check across grains: the category chart reads the item-level
 fact and the revenue tile reads the order-level table, and they give the same total
@@ -227,10 +264,14 @@ from gold.obt_orders
 where order_status not in ('canceled', 'unavailable') and has_items;
 -- 91777 | 14738387.06 | 160.59
 
--- 2. how far the data reaches
-select max(purchase_date) as data_through, count(*) as all_orders
-from gold.obt_orders;
--- 2018-07-31 | 92909
+-- 2. the newest sale: the same filter as query 1, because the tile reads the
+--    sales dataset. Over ALL orders the answer can be later: the four orders of
+--    2018-10 are canceled and have no items, so once they land the newest ORDER
+--    will be in October and the newest SALE will not.
+select max(purchase_date) as newest_sale
+from gold.obt_orders
+where order_status not in ('canceled', 'unavailable') and has_items;
+-- 2018-07-31
 
 -- 3. the same revenue from the item-level fact
 select
@@ -267,8 +308,8 @@ group by is_late;
 -- false | 83498 | 4.283
 ```
 
-The same comparison was repeated with a date range, purchases from 2018-01-01 to
-2018-06-30, to check that the ratios stay right under a filter: the range was applied
+The comparison was repeated with a third date range, purchases from 2018-01-01 to
+2018-06-30, to check that the ratios stay right under any filter: the range was applied
 to the dataset queries on one side and added to the `where` of the plain queries on
 the other. Both gave revenue 6,556,380.41 (also from the fact), 40,876 orders, average
 order value 160.40; 40,270 delivered, late rate 8.63%, 13.24 days against 25.11
@@ -290,12 +331,13 @@ python scripts\deploy_dashboard.py
 ```
 
 It finds the dashboard by its name ("Olist: sales, delivery and reviews"), creates it
-in your home folder or overwrites its draft, reads it back and compares it with the
+in your home folder or replaces its draft, reads it back and compares it with the
 file. It can be repeated; nothing is duplicated. The other modes:
 
 | Command | What it does |
 |---------|--------------|
-| `--dry-run` | Reads and validates the files. Connects to nothing |
+| `--overwrite` | Deploys even when the draft was edited in the UI, discarding those edits |
+| `--dry-run` | Reads and validates the files: one `.sql` per dataset and equal to the JSON, tables in `gold` only, every widget drawing fields its query returns and columns its dataset's SQL mentions. Connects to nothing; CI runs it on every pull request |
 | `--check` | Compares the workspace draft with the repository. Changes nothing |
 | `--sync` | Copies `dashboards/queries/*.sql` into the JSON, after editing a query. Connects to nothing |
 | `--pull` | The other direction: overwrites the JSON and the `.sql` files with the workspace draft, to keep edits made in the UI |
@@ -308,10 +350,20 @@ copy and the one to edit; the script refuses to deploy while the two differ.
 diff, commit. **Changing a query** is easiest in the `.sql` file: edit, `--sync`,
 deploy.
 
+**Edits made in the UI are not lost by accident.** After each deploy the script keeps
+a fingerprint of what it sent in `dashboards/.last_deployed`, a file git ignores.
+Before the next deploy it reads the draft: if the draft is neither what was last sent
+nor what the repository holds now, someone edited it in the UI, and the script stops
+and asks for `--pull` (keep the edits) or `--overwrite` (discard them). On a fresh
+clone there is no fingerprint, so any draft that differs from the repository is
+treated as edited. This was tried: an edit made to the draft through the API stopped
+the next deploy, `--check` reported the difference, and `--pull` brought the changed
+title into the JSON.
+
 **No catalog in the file.** Queries say `gold.obt_orders`. The catalog comes from
-`DATABRICKS_CATALOG` and is passed to the API as the datasets' default, as the
-warehouse id is looked up at deploy time. Nothing in the repository names the
-workspace, and the script prints neither the host nor the dashboard's id, URL or
+`DATABRICKS_CATALOG` and is passed to the API as the datasets' default, and the
+warehouse is the one in `DATABRICKS_HTTP_PATH`, the same one dbt uses. Nothing in the
+repository names the workspace, and the script prints neither the host nor the dashboard's id, URL or
 folder (the folder contains the owner's user name).
 
 The API was tried on Free Edition with the personal access token the project already
@@ -364,6 +416,24 @@ draws it as the last node of the lineage. It carries no `url`, because a dashboa
 address contains the workspace host. dbt does not read the dashboard: keeping
 `depends_on` in step with the queries is manual.
 
+## Rendering risks
+
+The definition was written by hand from the shapes of 30 dashboards exported from
+Databricks (the public `databricks/bundle-examples` and `dbdemos` repositories), not
+in the UI, and nobody has opened it. Where an exported file settled a doubt, the
+definition follows it; the rest is listed so the first look knows where to go.
+
+| Risk | What the exported files show | Status |
+|------|------------------------------|--------|
+| A bar chart with a numeric x axis (distribution of days late) | One export has exactly this: `bar`, quantitative x and y, a categorical colour with fixed colours | Follows it |
+| A date in a tile showing a time part | One export formats `MAX(date)` in a tile with `{"type": "date", "date": "locale-short-month"}` | Follows it |
+| A number format on a chart with two series (days to deliver against days promised) | No export puts a format on a two-series axis | Format removed; the axis and tooltips use the default, which may show many decimals |
+| The date filter not acting on a dataset | Exports made by the UI give each filter query a second, `..._associativity` field. Several hand-authored dashboards in Databricks' demo repository, with global date filters over one or two datasets, do without it | Written without it, like those. **Unverified** over four datasets. If the filter moves some pages and not others, re-create the filter in the UI and `--pull` |
+| The default date range | One export has a date-range default with two fixed dates, same shape | Follows it. **Unverified** |
+| Month labels shifting for a viewer west of UTC (a month truncated to midnight UTC can display as the last day of the month before) | Every export truncates months the same way, `DATE_TRUNC("MONTH", ...)`, which is what the UI generates | Left as the UI writes it. **Unverified**; if labels are a month early, the fix is a month column of text in the datasets |
+| Percent format (0.068 shown as 6.8%), BRL as a currency code | Exports use `number-percent` and `number-currency` with USD only | **Unverified** |
+| "all other categories" leading the category chart | It is the largest bar, and the chart sorts by value | Left: it keeps the chart's total equal to the revenue tile. Could not be pinned last without a sort option no export shows |
+
 ## What was run, and what was not
 
 **Run (8 December 2026):**
@@ -375,21 +445,21 @@ address contains the workspace host. dbt does not read the dashboard: keeping
 | Every widget's fields as SQL around its dataset (25 widgets with data, and the filter's column on all four datasets) | All run. Every field a chart draws exists in its query |
 | Reconciliation with plain SQL on gold | Table above: 13 figures equal |
 | The same under a date range, on both sides | Equal |
-| `deploy_dashboard.py` | Created the draft; a read-back equals the committed file. `--dry-run`, `--sync`, `--check` and a second deploy (update) run |
+| `deploy_dashboard.py` | Created the draft; a read-back equals the committed file. `--dry-run`, `--sync`, `--check`, updates, the stop on a draft edited behind its back, `--overwrite` and `--pull` all run against the real draft |
+| Reconciliation under the default range, both sides | Equal (second column of the table) |
 
 **Not run, not seen:**
 
-- **The dashboard on screen.** Nobody has looked at it. Unverified in particular:
-  that the widget specifications render as intended (they follow the shapes of
-  dashboards exported from Databricks, but the API accepts a definition without
-  validating its widgets); the 12-column layout; that the percent format shows 0.068
-  as 6.8%; that BRL is accepted as a currency code; how the date tile is displayed;
-  the sort order of the bar charts; and that the global date filter drives all four
-  datasets.
+- **The dashboard on screen.** Nobody has looked at it. The API accepts a definition
+  without validating its widgets, so everything under
+  [Rendering risks](#rendering-risks) is open, along with the 12-column layout and
+  the sort order of the bar charts.
 - **The SQL Databricks really generates for a widget.** The check above used SQL
   written to the same effect.
 - **Publishing and sharing**, by API or by hand.
-- **`--pull`**, beyond reading the draft back: no edit was made in the UI to pull.
+- **`--pull` after an edit made in the real UI.** It was tried on an edit made
+  through the API; the UI may save a definition in a different shape (its own ids,
+  extra fields), which would make the first pull a large diff.
 - **The dashboard after a new month lands.** Nothing in it depends on the dates, but
   it has only been queried with data through 2018-07.
 - **Performance.** Three datasets return about 90,000 rows each for the dashboard to

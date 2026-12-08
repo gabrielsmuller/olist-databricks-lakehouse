@@ -16,8 +16,8 @@
 -- and freight totals equal the staging totals to the cent.
 --
 -- ORDERS WITH NO ITEMS have no row here: there is no item to describe. They
--- are 677 of the orders landed so far (775 in the full dataset), mostly unavailable
--- or canceled. They are all in obt_orders, with item_count = 0.
+-- are 775 orders in the full dataset, mostly unavailable or canceled. They
+-- are all in obt_orders, with item_count = 0.
 --
 -- ORDER-LEVEL VALUES. A value that belongs to the whole order is repeated on
 -- every item row if it is simply joined in, and a sum then counts it once

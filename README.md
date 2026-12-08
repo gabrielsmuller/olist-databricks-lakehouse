@@ -20,7 +20,7 @@ flowchart TD
     subgraph pc["Owner's PC"]
         loader["load_bronze.py<br/>first load, month slices"]
         stage["stage_upstream.py<br/>held-back months"]
-        sim["simulate_changes.py<br/>seller and product changes"]
+        sim["simulate_changes.py<br/>changed sellers and products,<br/>appended as new rows"]
     end
 
     subgraph dbx["Databricks Free Edition: Unity Catalog, one serverless SQL warehouse"]
@@ -34,6 +34,7 @@ flowchart TD
         end
 
         subgraph dbt["dbt project"]
+            seed["seed: change_batches<br/>effective date of each change batch"]
             staging["staging: 11 views<br/>rename, cast, clean"]
             inter["intermediate: 9 models<br/>one row per order, person, version"]
             marts[("gold<br/>fct_order_items (incremental)<br/>dim_customer, dim_seller, dim_product,<br/>dim_date, obt_orders")]
@@ -55,6 +56,7 @@ flowchart TD
     landing -- "COPY INTO" --> bronze
     land --> build
     bronze --> staging --> inter --> marts
+    seed --> inter
     staging --> snaps
     build -. runs .-> dbt
     marts --> dash
@@ -176,10 +178,11 @@ against days promised, the distribution of days late, by state) and **review sco
 defined in [dashboards/](dashboards/) and deployed with
 [scripts/deploy_dashboard.py](scripts/deploy_dashboard.py).
 
-With purchases through 2018-07: 14,738,387.06 BRL of revenue on 91,777 orders
-(average 160.59); 6.81% of 90,119 delivered orders arrived late; reviews average
-4.08, 4.28 when delivered on time and 2.22 when late. Each of these was reconciled
-with a plain query on gold, and [DASHBOARD.md](docs/DASHBOARD.md) gives the metric
+With purchases through 2018-07 and the date filter cleared: 14,738,387.06 BRL of
+revenue on 91,777 orders (average 160.59); 6.81% of 90,119 delivered orders arrived
+late; reviews average 4.08, 4.28 when delivered on time and 2.22 when late. (The
+filter opens on January 2017 onwards, which leaves out 329 early orders and moves
+these figures slightly.) Each of these was reconciled with a plain query on gold, and [DASHBOARD.md](docs/DASHBOARD.md) gives the metric
 definitions, including how canceled and undelivered orders are treated in each.
 
 The dashboard is deployed as a draft and has not been published; screenshots are not
@@ -207,18 +210,23 @@ dbt build
 ```
 
 That gives the `dev` schemas. The two change batches are needed: the seed of
-effective dates lists them, and a test fails while bronze and the seed disagree.
-(This short path was assembled from the phases as they were run, one after another,
-on one workspace; it has not been replayed end to end on an empty one.) The scheduled job, which builds `prod`, and the
-dashboard are each one command more:
+effective dates lists them, and a test fails while bronze and the seed disagree. `prod`, which the dashboard reads, is built by the scheduled job. Stage the held-back
+months for it, starting with the month right after `--through`, deploy the job and
+start one run, then deploy the dashboard:
 
 ```powershell
-python scripts\deploy_job.py
+python ingestion\stage_upstream.py --from 2018-06
+python scripts\deploy_job.py --run next
 python scripts\deploy_dashboard.py
 ```
 
-The dashboard reads `gold`, which exists only after the job's first run
-([AUTOMATION.md](docs/AUTOMATION.md#first-deployment)).
+`--run next` lands the first staged month and builds `silver`, `gold` and
+`snapshots`; `--run none` builds them without landing anything. Deploying the job
+without `--run` only creates it, paused. The careful order, with a dry run of the
+landing first, is in [AUTOMATION.md](docs/AUTOMATION.md#first-deployment).
+
+This short path was assembled from the phases as they were run, one after another, on
+one workspace. It has not been replayed end to end on an empty one.
 
 Where each target writes:
 
