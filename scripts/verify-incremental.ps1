@@ -51,8 +51,8 @@ if (-not (Test-Path $dbt)) { $dbt = 'dbt' }
 # would then be the table against itself, which is always "equal". So the
 # prefix must start with "verify" (which also rules out dev, prod and an
 # empty one), and the throwaway fact must not be the table being checked.
-if ($Prefix -cnotmatch '^verify[a-z0-9_]*$') {
-    Write-Host "Refused: -Prefix '$Prefix'. The throwaway schemas are replaced and then dropped, so the prefix must start with 'verify' (lower-case letters, digits and _ only)."
+if ($Prefix -cnotmatch '^verify(_[a-z0-9]+)*$') {
+    Write-Host "Refused: -Prefix '$Prefix'. The throwaway schemas are replaced and then dropped, so the prefix must be 'verify', optionally followed by _parts of lower-case letters and digits (verify_2)."
     exit 1
 }
 if ("${Prefix}_gold" -eq $IncrementalSchema) {

@@ -1,7 +1,10 @@
 """Shared pieces for the bronze ingestion scripts.
 
-Everything that talks to Databricks lives here, so the two scripts
-(load_bronze.py and simulate_changes.py) only describe *what* to load.
+Everything that talks to Databricks from a PC lives here, so the scripts
+that run there (load_bronze.py, simulate_changes.py, stage_upstream.py) only
+describe *what* to move. land_next_month.py, which runs inside a Databricks
+job, imports the constants and the COPY INTO statement from here and
+nothing else: it has Spark and needs no connection of its own.
 
 Two different Databricks interfaces are used, because each does one job well:
 
@@ -32,6 +35,11 @@ DEFAULT_ZIP = Path(__file__).resolve().parent.parent / "data" / "raw" / "archive
 
 BRONZE_SCHEMA = "bronze"
 LANDING_VOLUME = "landing"
+# Where the months that have not landed yet wait inside the workspace
+# (ingestion/stage_upstream.py puts them there, the scheduled job takes them
+# out one at a time; docs/AUTOMATION.md).
+UPSTREAM_VOLUME = "upstream"
+UPSTREAM_MANIFEST = "manifest.json"
 
 # Columns added to every bronze table by the loader.
 METADATA_COLUMNS = ("_ingested_at", "_source_file")
@@ -151,6 +159,44 @@ def sql_text(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
+def copy_into_statement(table_name: str, columns: list[str], landing_dir: str,
+                        file_names: list[str]) -> str:
+    """The COPY INTO statement that loads the named files into one bronze table.
+
+    It is a function of its own because two programs send it: this module's
+    Lakehouse.copy_into, from a PC through the SQL warehouse, and
+    land_next_month.py, inside a Databricks job through `spark.sql`. COPY INTO
+    keeps its "already loaded" list in the target table itself, per file path,
+    so both must name the files the same way and stamp the same two columns,
+    or a file loaded by one would not look loaded to the other.
+
+    `_metadata` is a hidden column every file read exposes; file_path is the
+    full path of the file the row came from. current_timestamp() is evaluated
+    once per statement, so all rows of one COPY INTO share one _ingested_at.
+    """
+    for name in [*columns, *table_name.split(".")]:
+        if not IDENTIFIER_RE.match(name):
+            raise ValueError(f"Unexpected identifier: {name!r}")
+    files_sql = ", ".join(f"'{sql_text(name)}'" for name in file_names)
+    return f"""copy into {table_name}
+from (
+    select
+        {", ".join(columns)},
+        current_timestamp() as _ingested_at,
+        _metadata.file_path as _source_file
+    from '{landing_dir}/'
+)
+fileformat = csv
+files = ({files_sql})
+format_options (
+    'header' = 'true',
+    'multiLine' = 'true',
+    'quote' = '"',
+    'escape' = '"',
+    'encoding' = 'UTF-8'
+)"""
+
+
 class LandingFileConflict(Exception):
     """A file with this name but different content is already in the volume."""
 
@@ -172,11 +218,16 @@ class Lakehouse:
 
         # auth_type="pat" makes the SDK use exactly this token and ignore any
         # other credentials it might find on the machine.
-        self._files = WorkspaceClient(host=f"https://{host}", token=token, auth_type="pat").files
-        self._connection = sql.connect(
+        self._workspace = WorkspaceClient(host=f"https://{host}", token=token, auth_type="pat")
+        self._files = self._workspace.files
+        # The SQL connection is opened on first use (in run(), below): opening
+        # it starts the warehouse, and a script that only moves files
+        # (stage_upstream.py) has no need to.
+        self._connect = lambda: sql.connect(
             server_hostname=host, http_path=http_path, access_token=token
         )
-        self._cursor = self._connection.cursor()
+        self._connection = None
+        self._cursor = None
 
     # -- naming ------------------------------------------------------------
 
@@ -203,6 +254,9 @@ class Lakehouse:
         a SQL warehouse, so no error is swallowed here: if fetching fails, the
         caller sees it.
         """
+        if self._cursor is None:
+            self._connection = self._connect()
+            self._cursor = self._connection.cursor()
         self._cursor.execute(statement)
         return self._cursor.fetchall()
 
@@ -263,26 +317,9 @@ comment '{sql_text(source.comment)}'"""
         # FILES accepts at most 1000 names per statement.
         for start in range(0, len(file_names), 500):
             chunk = file_names[start:start + 500]
-            files_sql = ", ".join(f"'{name}'" for name in chunk)
-            result = self.run(
-                f"""copy into {self.table_name(source.table)}
-from (
-    select
-        {", ".join(columns)},
-        current_timestamp() as _ingested_at,
-        _metadata.file_path as _source_file
-    from '{self.landing_dir(source.table)}/'
-)
-fileformat = csv
-files = ({files_sql})
-format_options (
-    'header' = 'true',
-    'multiLine' = 'true',
-    'quote' = '"',
-    'escape' = '"',
-    'encoding' = 'UTF-8'
-)"""
-            )
+            result = self.run(copy_into_statement(
+                self.table_name(source.table), columns, self.landing_dir(source.table), chunk
+            ))
             if not result:
                 # COPY INTO always reports one row of counts. Nothing back means
                 # something is wrong; do not report it as "0 rows inserted".
@@ -315,9 +352,14 @@ format_options (
         Files in the landing zone are therefore write-once. Changed data must
         arrive under a new name.
         """
+        return self.upload_to(
+            f"{self.landing_dir(table)}/{file_name}", f"{table}/{file_name}", content
+        )
+
+    def upload_to(self, path: str, label: str, content: bytes) -> bool:
+        """Write-once upload to any volume path. `label` names the file in errors."""
         from databricks.sdk.errors import NotFound
 
-        path = f"{self.landing_dir(table)}/{file_name}"
         try:
             existing = self._files.get_metadata(path).content_length
         except NotFound:
@@ -326,7 +368,7 @@ format_options (
             return False
         if existing is not None:
             raise LandingFileConflict(
-                f"{table}/{file_name} is already in the landing volume with a different "
+                f"{label} is already in the volume with a different "
                 f"size ({existing} bytes there, {len(content)} bytes here). Landing files "
                 "are write-once: COPY INTO would not reload a replaced file. If the "
                 "source data really changed, see 'Redoing a table' in docs/BRONZE.md."
@@ -336,6 +378,53 @@ format_options (
         self._files.upload(path, io.BytesIO(content), overwrite=False)
         return True
 
+    # -- the upstream volume (months waiting for the scheduled job) ----------
+
+    def upstream_dir(self) -> str:
+        return f"/Volumes/{self.catalog}/{BRONZE_SCHEMA}/{UPSTREAM_VOLUME}"
+
+    def ensure_upstream_volume(self) -> None:
+        """Create the upstream volume through the Unity Catalog API.
+
+        The API and not `create volume` in SQL, so that staging files needs
+        no running warehouse. The bronze schema must exist already (the first
+        load_bronze.py run creates it).
+        """
+        from databricks.sdk.errors import NotFound
+        from databricks.sdk.service.catalog import VolumeType
+
+        try:
+            self._workspace.volumes.read(f"{self.catalog}.{BRONZE_SCHEMA}.{UPSTREAM_VOLUME}")
+        except NotFound:
+            self._workspace.volumes.create(
+                catalog_name=self.catalog, schema_name=BRONZE_SCHEMA, name=UPSTREAM_VOLUME,
+                volume_type=VolumeType.MANAGED,
+                comment="Order months not landed yet, waiting for the scheduled job "
+                        "(ingestion/stage_upstream.py, docs/AUTOMATION.md).",
+            )
+
+    def write_file(self, path: str, content: bytes) -> None:
+        """Upload, replacing what is there. Only for the manifest, never for data."""
+        self._files.upload(path, io.BytesIO(content), overwrite=True)
+
+    def file_exists(self, path: str) -> bool:
+        from databricks.sdk.errors import NotFound
+
+        try:
+            self._files.get_metadata(path)
+        except NotFound:
+            return False
+        return True
+
+    def read_file(self, path: str) -> bytes | None:
+        from databricks.sdk.errors import NotFound
+
+        try:
+            return self._files.download(path).contents.read()
+        except NotFound:
+            return None
+
     def close(self) -> None:
-        self._cursor.close()
-        self._connection.close()
+        if self._connection is not None:
+            self._cursor.close()
+            self._connection.close()

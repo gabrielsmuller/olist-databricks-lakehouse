@@ -25,14 +25,21 @@ That is the load this project starts from. Other forms:
 | Command | What it does |
 |---------|--------------|
 | `python ingestion\load_bronze.py --through 2018-05 --dry-run` | Prints the files and row counts it would load. Connects to nothing. |
-| `python ingestion\load_bronze.py --from 2018-07 --through 2018-07 --skip-dimensions` | Lands one more month of orders, items, payments and reviews. |
-| `python ingestion\load_bronze.py --from 2018-07 --through 2018-08 --skip-dimensions` | Lands a range of months. |
-| `python ingestion\load_bronze.py --from 2018-07 --through 2018-07 --skip-dimensions --only orders` | Lands one table of the month and leaves the rest for a later run. For testing how the models cope with a month that arrives in pieces; see below. |
+| `python ingestion\load_bronze.py --from 2018-08 --through 2018-08 --skip-dimensions` | Lands one more month of orders, items, payments and reviews, from the PC. Since Phase 6 the scheduled job does this ([AUTOMATION.md](AUTOMATION.md)); see the note under the table. |
+| `python ingestion\load_bronze.py --from 2018-08 --through 2018-09 --skip-dimensions` | Lands a range of months. |
+| `python ingestion\load_bronze.py --from 2018-08 --through 2018-08 --skip-dimensions --only orders` | Lands one table of the month and leaves the rest for a later run. For testing how the models cope with a month that arrives in pieces; see below. |
 | `python ingestion\load_bronze.py --all-months` | Loads everything. Leaves nothing to land later. |
 | `python ingestion\simulate_changes.py --batch 3` | Appends the next batch of synthetic seller and product changes. Add its row to `seeds/change_batches.csv`. |
 
-Landed so far: purchases through **2018-06**, and change batches 1 and 2 (see
+Landed so far: purchases through **2018-07**, and change batches 1 and 2 (see
 [What is in bronze](#what-is-in-bronze)).
+
+**The scheduled job lands the remaining months** (Phase 6,
+[AUTOMATION.md](AUTOMATION.md)); the PC loader is no longer the normal way. If you
+land a staged month from the PC anyway, nothing breaks: both programs produce the same
+files, so the job finds that month in bronze with the expected row counts and moves on
+to the next. Do not do it while a job run is in progress, and remember that the build
+is then yours to run too.
 
 Either `--through` or `--all-months` is required, so that nobody loads the held-back
 months by accident. `--from` defaults to the earliest month in the data.
@@ -180,15 +187,15 @@ orders, not from this table.
 | Month | Orders | Status |
 |-------|-------:|--------|
 | 2018-06 | 6,167 | Landed on 4 December 2026 (Phase 5b), in three steps |
-| 2018-07 | 6,292 | Held back |
-| 2018-08 | 6,512 | Held back |
-| 2018-09 | 16 | Held back |
-| 2018-10 | 4 | Held back |
+| 2018-07 | 6,292 | Landed on 8 December 2026 (Phase 6), by the scheduled job's first landing run |
+| 2018-08 | 6,512 | Held back, staged in the `upstream` volume for the job |
+| 2018-09 | 16 | Held back, staged |
+| 2018-10 | 4 | Held back, staged |
 
 That was 18,991 orders (19%) to land one month at a time and exercise the incremental
-model; 12,824 remain for the scheduled job of Phase 6. The data runs from 2016-09 to
-2018-10 and has no orders in 2016-11, so there are 25 monthly slices in all: 21 loaded
-and 4 held back.
+model; 6,532 remain for the scheduled job ([AUTOMATION.md](AUTOMATION.md)). The data
+runs from 2016-09 to 2018-10 and has no orders in 2016-11, so there are 25 monthly
+slices in all: 22 loaded and 3 held back.
 
 ### Idempotency
 
@@ -265,20 +272,23 @@ category on this copy should keep that in mind.
 
 ## What is in bronze
 
-**Now** (4 December 2026, after Phase 5b landed 2018-06 and change batch 2):
+**Now** (8 December 2026, after the scheduled job of Phase 6 landed 2018-07):
 
 | Bronze table | Rows | Files |
 |--------------|-----:|------:|
-| `orders` | 86,617 | 21 |
-| `order_items` | 98,309 | 21 |
-| `order_payments` | 90,661 | 21 |
-| `order_reviews` | 86,449 | 21 |
+| `orders` | 92,909 | 22 |
+| `order_items` | 105,401 | 22 |
+| `order_payments` | 97,168 | 22 |
+| `order_reviews` | 92,718 | 22 |
 | `sellers` | 3,135 (3,095 + 2 batches of 20) | 3 |
 | `products` | 33,011 (32,951 + 2 batches of 30) | 3 |
 
-The three tables loaded once are unchanged. Still held back: 12,824 orders, 14,341
-items, 13,225 payments, 12,775 reviews. The loader checked each June file against its
-local row count (6,167 orders, 7,078 items, 6,419 payments, 6,147 reviews).
+The three tables loaded once are unchanged. Still held back: 6,532 orders, 7,249
+items, 6,718 payments, 6,506 reviews, in three months. Their files wait in a second
+volume, `bronze.upstream`, from which the job takes one month per run. The job checked
+each July file against the row count recorded when it was staged (6,292 orders, 7,092
+items, 6,507 payments, 6,269 reviews). Before that, on 4 December, Phase 5b had landed
+2018-06 from the PC (6,167 orders, 7,078 items, 6,419 payments, 6,147 reviews).
 
 **After the first load** (`--through 2018-05`) and change batch 1, the state the rest of
 this page describes. "Source rows" is
@@ -313,7 +323,7 @@ Orders per purchase month (the size of each slice):
 | 2016-10 | 324 | 2017-08 | 4,331 | 2018-04 | 6,939 |
 | 2016-12 | 1 | 2017-09 | 4,285 | 2018-05 | 6,873 |
 | 2017-01 | 800 | 2017-10 | 4,631 | 2018-06 | 6,167 (landed in Phase 5b) |
-| 2017-02 | 1,780 | 2017-11 | 7,544 | 2018-07 | 6,292 (held back) |
+| 2017-02 | 1,780 | 2017-11 | 7,544 | 2018-07 | 6,292 (landed in Phase 6) |
 | 2017-03 | 2,682 | 2017-12 | 5,673 | 2018-08 | 6,512 (held back) |
 | 2017-04 | 2,404 | 2018-01 | 7,269 | 2018-09 | 16 (held back) |
 | 2017-05 | 3,700 | 2018-02 | 6,728 | 2018-10 | 4 (held back) |

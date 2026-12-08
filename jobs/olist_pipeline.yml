@@ -1,0 +1,151 @@
+# The scheduled pipeline, as code. This file is the "settings" of one
+# Databricks job, in the shape the Jobs API takes
+# (https://docs.databricks.com/api/workspace/jobs/create), written as YAML so
+# it can carry comments. scripts/deploy_job.py reads it, fills in the three
+# placeholders (dollar sign, name in braces) and creates the job, or updates it if a job with this
+# name exists. Nothing is clicked together in the UI, so the job can be
+# reviewed in a pull request and rebuilt from the repository.
+#
+# The placeholders are filled in at deploy time and never committed:
+#   ${GIT_BRANCH}          the branch the job checks out (--branch; without it
+#                          the job keeps its branch, and a new job gets main)
+#   ${DATABRICKS_CATALOG}  from the environment, like everything else here
+#   ${WAREHOUSE_ID}        looked up in the workspace by deploy_job.py
+#
+# WHAT A JOB IS. A job is a list of TASKS with dependencies between them, a
+# trigger (here a schedule) and the compute to run on. Every start of the job
+# is a RUN; a run is green only if every task succeeded. docs/AUTOMATION.md
+# walks through all of it.
+
+name: olist-lakehouse-pipeline
+description: >-
+  Lands the next held-back order month into bronze, then runs dbt source
+  freshness and dbt build on the prod target (silver, gold, snapshots).
+  Defined in jobs/olist_pipeline.yml of the repository; change it there and
+  redeploy, not here.
+
+# ONE RUN AT A TIME. The incremental fact's high-water marks are only correct
+# if two loads of the same bronze table never overlap (docs/INCREMENTAL.md).
+# With 1 here, a run that is started while another is still going does not
+# run beside it. `queue` makes it wait its turn instead of being skipped.
+max_concurrent_runs: 1
+queue:
+  enabled: true
+
+# A run takes about three and a half minutes (8 December 2026). One that is
+# still going after an hour is stuck; stop it instead of letting it hold the warehouse.
+timeout_seconds: 3600
+
+# WHEN. Quartz cron has six fields: second minute hour day-of-month month
+# day-of-week. This is "09:00 UTC every Monday". Weekly and not daily on
+# purpose: only three months are left to land, each run costs a few
+# minutes of a small warehouse, and Free Edition stops all compute for the
+# day once its quota is used up.
+#
+# PAUSED in the file: a job that is created starts with its schedule off.
+# `deploy_job.py --unpause` switches it on, `--pause` off again; a deploy
+# with neither leaves the schedule as it is in the workspace.
+schedule:
+  quartz_cron_expression: "0 0 9 ? * MON"
+  timezone_id: UTC
+  pause_status: PAUSED
+
+# WHICH CODE. Every run checks this branch out fresh from GitHub. The
+# repository is public, so no git credential is needed. What runs is what is
+# merged: there is no copy of the code in the workspace to go stale.
+git_source:
+  git_url: https://github.com/gabrielsmuller/olist-databricks-lakehouse
+  git_provider: gitHub
+  git_branch: ${GIT_BRANCH}
+
+# JOB PARAMETERS: values a run can be started with. A scheduled run uses the
+# defaults. "Run now with different parameters" in the UI, or
+# `deploy_job.py --run plan`, overrides them for one run.
+parameters:
+  # next = land the next month, then build (the schedule)
+  # plan = show which month would land, land nothing, then build
+  # none = land nothing, only build
+  - name: land
+    default: next
+  - name: catalog
+    default: ${DATABRICKS_CATALOG}
+
+# COMPUTE. Free Edition has serverless only, so there is no cluster to
+# describe. An "environment" is just the Python packages a serverless task
+# gets. The dbt versions must be the ones in requirements.txt, so that the
+# job, CI and your PC all run the same dbt; deploy_job.py refuses to deploy
+# if they differ.
+environments:
+  - environment_key: loader
+    spec:
+      environment_version: "2"
+  - environment_key: dbt
+    spec:
+      environment_version: "2"
+      dependencies:
+        - dbt-core==1.12.7
+        - dbt-databricks==1.13.1
+
+tasks:
+  # 1. LAND. A Python file from the repository, run on serverless compute.
+  #    It moves one month from the `upstream` volume into `landing` and loads
+  #    it into bronze. If no month is left it does nothing and succeeds.
+  #    {{job.parameters.x}} is filled in by Databricks when the run starts.
+  #
+  #    NEVER RETRIED. A task can be retried in two ways and both are switched
+  #    off here: max_retries (0 = never) and, on serverless, "auto
+  #    optimization", which retries a failed task by itself (seen on this
+  #    job's first run: one failure, two attempts). Loading data is the one
+  #    step where "try again" must be a person's decision: a retry after a
+  #    failure that came later than the month's last load would find that
+  #    month complete and land the NEXT one inside the same run.
+  - task_key: land_next_month
+    description: Land the next staged order month into bronze (or none, if none is left).
+    environment_key: loader
+    max_retries: 0
+    retry_on_timeout: false
+    disable_auto_optimization: true
+    spark_python_task:
+      source: GIT
+      python_file: ingestion/land_next_month.py
+      parameters:
+        - --catalog
+        - "{{job.parameters.catalog}}"
+        - --mode
+        - "{{job.parameters.land}}"
+
+  # 2. BUILD. A dbt task: Databricks installs dbt, checks the project out and
+  #    runs these commands in order, stopping at the first that fails. The
+  #    SQL runs on the SQL warehouse named by warehouse_id.
+  #
+  #    depends_on: this task starts only if landing succeeded. A month that
+  #    is half in bronze fails the run in red; starting the job again
+  #    finishes that month and then builds.
+  #
+  #    The commands:
+  #      dbt deps               installs dbt_utils (package-lock.yml pins it)
+  #      dbt source freshness   records how old each bronze order table is.
+  #                             Warn-only by design, so it never fails the run
+  #      dbt build              seed, snapshots, models and tests, in DAG
+  #                             order. One command on purpose: the fact must
+  #                             never be built without the dimensions it reads
+  #
+  #    --profiles-dir jobs/dbt_profile --target prod: the job has its own
+  #    profiles.yml, and that file explains why. It is given on each command
+  #    and not as the task's `profiles_directory` setting, because the API
+  #    allows that setting only on a task WITHOUT a warehouse_id, and this
+  #    task needs the warehouse_id: it is what makes Databricks hand the
+  #    run its connection variables (DBT_HOST, DBT_ACCESS_TOKEN,
+  #    DBT_WAREHOUSE_ID).
+  - task_key: dbt_build
+    description: dbt deps, source freshness and build on the prod target.
+    depends_on:
+      - task_key: land_next_month
+    environment_key: dbt
+    dbt_task:
+      source: GIT
+      warehouse_id: ${WAREHOUSE_ID}
+      commands:
+        - dbt deps
+        - dbt source freshness --profiles-dir jobs/dbt_profile --target prod
+        - dbt build --profiles-dir jobs/dbt_profile --target prod

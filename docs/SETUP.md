@@ -300,7 +300,7 @@ git remote add origin https://github.com/<your-username>/<repo-name>.git
 git push -u origin main
 ```
 
-Do not add any GitHub Actions secrets yet. Phase 6 does that.
+The GitHub Actions secrets come last, in [step 10](#10-add-the-github-actions-secrets).
 
 ## 9. Load the bronze tables
 
@@ -315,6 +315,74 @@ Delta tables and checks the row counts. This is the first step that writes to th
 workspace, so it is also the real test of the token's scopes (step 4).
 [BRONZE.md](BRONZE.md) explains what it does, why the orders arrive in monthly slices,
 and how to land the remaining months later.
+
+## 10. Add the GitHub Actions secrets
+
+CI builds every pull request on your warehouse ([AUTOMATION.md](AUTOMATION.md#ci-on-pull-requests)),
+and for that GitHub needs the same four values as your `.env`: three as **secrets**
+and the catalog name, which is not sensitive, as a **variable**.
+
+- [ ] In the repository on GitHub: **Settings > Secrets and variables > Actions**.
+      On the **Secrets** tab, **New repository secret**, three times:
+
+| Secret | Value |
+|--------|-------|
+| `DATABRICKS_HOST` | Server hostname, no `https://` (step 3) |
+| `DATABRICKS_HTTP_PATH` | HTTP path (step 3) |
+| `DATABRICKS_TOKEN` | A personal access token (step 4) |
+
+- [ ] On the **Variables** tab, **New repository variable**: `DATABRICKS_CATALOG`, with
+      the catalog name (step 2), for example `workspace`.
+
+The same from a terminal, with the GitHub CLI. Each `gh secret set` asks for the value
+and does not show it; nothing is written to your shell history:
+
+```powershell
+gh secret set DATABRICKS_HOST
+```
+
+```powershell
+gh secret set DATABRICKS_HTTP_PATH
+```
+
+```powershell
+gh secret set DATABRICKS_TOKEN
+```
+
+```powershell
+gh variable set DATABRICKS_CATALOG --body workspace
+```
+
+Set all four. With none, the warehouse job is skipped with a warning; with only some,
+it fails and says how many it found.
+
+- [ ] Prefer a **second token** made only for CI (name it `github-actions`), so that
+      it can be revoked without breaking local work. It needs the `sql` scope at its
+      write level and nothing else: CI only runs SQL.
+- [ ] Open or update a pull request and check that the **Build on warehouse** job ran
+      its build steps. Until the settings exist that job passes with a warning and
+      builds nothing.
+
+A secret can be replaced but never read back, by you or by anyone else. GitHub hides
+its value in logs, and pull requests from forks do not receive it.
+
+Why: GitHub Actions runs outside Databricks, so, like dbt on your PC, it has to
+present a token. The scheduled job runs inside Databricks and needs none.
+
+That the `sql` scope alone is enough for CI is taken from what CI does (it runs SQL
+statements and calls no other API); it was not tested with such a token.
+
+## 11. Deploy the scheduled job
+
+- [ ] Follow [AUTOMATION.md](AUTOMATION.md#first-deployment). It uses the token in
+      `.env` to call the Jobs API from your PC.
+
+About the token: creating, running and deleting a job, and importing a notebook, all
+worked with the token this project was built with. Which scopes that token carries
+cannot be read back through the API, so this guide cannot name the exact scope to
+add to a restricted token. If `deploy_job.py` is refused, the error message names the
+missing scope: generate a new token that includes it (step 4), or one with no scope
+restriction.
 
 ---
 

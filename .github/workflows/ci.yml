@@ -1,31 +1,52 @@
 name: CI
 
+# Two jobs run on every pull request into main:
+#
+#   check   "Parse and lint". No warehouse, no secrets, about a minute.
+#           Runs for every pull request, forks included.
+#   build   "Build on warehouse". `dbt build` into schemas of the pull
+#           request's own (ci_pr<number>_silver, _gold, _snapshots), then
+#           drops them. Needs three repository secrets and one variable.
+#
+# docs/AUTOMATION.md explains each choice made here.
+
 on:
+  # `pull_request`, never `pull_request_target`. With `pull_request` a pull
+  # request from a FORK runs without access to secrets, which is the point:
+  # a stranger's code must not run next to a warehouse token.
+  # `pull_request_target` would hand it the secrets.
   pull_request:
     branches: [main]
   # Lets you start a run by hand from the Actions tab.
   workflow_dispatch:
 
-# A newer push to the same pull request cancels the run still in progress.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
+
+# `shell: bash` (explicitly) makes GitHub run each step with `pipefail`, so
+# `dbt ... | sed ...` fails when dbt fails, not only when sed does.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   check:
     name: Parse and lint
     runs-on: ubuntu-latest
+    # A newer push to the same pull request cancels the run still in
+    # progress. Safe here: this job leaves nothing behind.
+    concurrency:
+      group: ci-check-${{ github.ref }}
+      cancel-in-progress: true
     # Stops a stuck run (for example one waiting on a network call) from
     # using up Actions minutes.
     timeout-minutes: 10
 
     # profiles.yml reads these with env_var(). `dbt parse` never connects to
-    # the warehouse, but it does need every variable to exist, so until the
-    # real secrets are added these are placeholders, not credentials. The host
-    # uses the reserved .invalid domain, which can never resolve.
+    # the warehouse, but it does need every variable to exist. This job
+    # deliberately uses placeholders, not the secrets: it must give the same
+    # answer for a fork, which has no secrets. The host uses the reserved
+    # .invalid domain, which can never resolve.
     env:
       DATABRICKS_HOST: example.invalid
       DATABRICKS_HTTP_PATH: /sql/1.0/warehouses/placeholder
@@ -59,24 +80,176 @@ jobs:
         # tests, which are SQL templates too.
         run: sqlfluff lint models tests
 
-      # The ingestion scripts need a real workspace, so CI cannot run them.
+      # The ingestion and deploy scripts need a real workspace, so CI cannot run them.
       # Compiling them still catches syntax errors.
       - name: Check ingestion scripts compile
-        run: python -m compileall -q ingestion
+        run: python -m compileall -q ingestion scripts
 
-      # ---------------------------------------------------------------------
-      # PHASE 6: enable `dbt build` against the warehouse.
+      # The part of the landing task that decides what to land is plain
+      # Python and has unit tests; they need no workspace.
+      - name: Unit-test the landing decision
+        run: python -m unittest discover -s ingestion -p "test_*.py"
+
+  build:
+    name: Build on warehouse
+    runs-on: ubuntu-latest
+    needs: check
+
+    # FORKS. A pull request from a fork gets no secrets, so this job could
+    # only fail there. Skip it; "Parse and lint" above still runs for forks.
+    # (A run started by hand has no pull request and always passes this test.)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+
+    # Two full builds take about ten minutes; a build that is still going
+    # after half an hour is stuck.
+    timeout-minutes: 30
+
+    # One build per pull request at a time, and NO cancelling of a build
+    # that has started: it always reaches its own cleanup. A push made
+    # meanwhile WAITS. GitHub keeps only ONE waiting run per group, so of
+    # several pushes made during a build the newest waits and the ones in
+    # between are cancelled before they start, which is what is wanted: only
+    # the latest commit matters. The cleanup workflow (ci-cleanup.yml) uses
+    # the same group, so it waits its turn too and never drops schemas under
+    # a running build.
+    concurrency:
+      group: ci-warehouse-${{ github.event.pull_request.number || 'manual' }}
+      cancel-in-progress: false
+
+    # Only what is NOT secret is set for the whole job. The host, the HTTP
+    # path and the token are given to the few steps that talk to the
+    # warehouse, each in its own `env`. Steps that run other people's code
+    # (the checkout and setup actions, `pip install`, `dbt deps`) never see
+    # them, so a compromised package could not read the token.
+    env:
+      # ci_pr42 on a pull request, ci_manual when started by hand. Every
+      # pull request builds into its own three schemas, so two pull requests
+      # never overwrite each other, and none can touch dev or prod.
+      DBT_CI_SCHEMA: ci_${{ github.event.pull_request.number && format('pr{0}', github.event.pull_request.number) || 'manual' }}
+      # Keeps dbt from sending anonymous usage statistics from the runner.
+      DO_NOT_TRACK: "1"
+
+    steps:
+      # THREE CASES.
+      #   all four settings present   build
+      #   none present                skip with a warning and stay green: a
+      #                               new clone, or a Dependabot pull request
+      #                               (which gets no secrets), must not fail
+      #   some present                FAIL: a half-configured repository is a
+      #                               mistake, and a green check would hide it
+      # `secrets` cannot be read in a job-level `if`, so this first step
+      # looks at them and every later step asks `ready`.
       #
-      # Before uncommenting:
-      #   1. Add repository secrets DATABRICKS_HOST, DATABRICKS_HTTP_PATH,
-      #      DATABRICKS_TOKEN and DATABRICKS_CATALOG
-      #      (Settings > Secrets and variables > Actions).
-      #   2. In the env block above, replace each placeholder with
-      #      ${{ secrets.NAME }}.
+      # Three are SECRETS; the catalog is a repository VARIABLE (`vars`). A
+      # catalog name is not sensitive, and as a secret GitHub would replace
+      # it with *** in every log line that names a table.
       #
-      # `dbt build` runs models, tests, seeds and snapshots in DAG order, into
-      # schemas prefixed with DBT_CI_SCHEMA (ci_pr<number>_silver, ...).
-      # Raise timeout-minutes above when this is enabled.
-      # ---------------------------------------------------------------------
-      # - name: Build and test
-      #   run: dbt build --target ci
+      # The step also registers two extra MASKS. GitHub hides a secret's
+      # exact value, but only the whole value: the warehouse id is the last
+      # part of DATABRICKS_HTTP_PATH and the workspace's own name is the
+      # first part of DATABRICKS_HOST, and either could be printed alone.
+      - name: Check that the connection settings are set
+        id: secrets
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_CATALOG: ${{ vars.DATABRICKS_CATALOG }}
+        run: |
+          set_count=0
+          for value in "$DATABRICKS_HOST" "$DATABRICKS_HTTP_PATH" "$DATABRICKS_TOKEN" "$DATABRICKS_CATALOG"; do
+            if [ -n "$value" ]; then set_count=$((set_count + 1)); fi
+          done
+          if [ "$set_count" -eq 4 ]; then
+            echo "::add-mask::${DATABRICKS_HTTP_PATH##*/}"
+            echo "::add-mask::${DATABRICKS_HOST%%.*}"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [ "$set_count" -eq 0 ]; then
+            echo "::warning::Warehouse build skipped: none of the DATABRICKS_* settings is configured (docs/SETUP.md step 10)."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Only $set_count of the 4 DATABRICKS_* settings are configured. Set all of DATABRICKS_HOST, DATABRICKS_HTTP_PATH, DATABRICKS_TOKEN (secrets) and DATABRICKS_CATALOG (variable); see docs/SETUP.md step 10."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.secrets.outputs.ready == 'true'
+
+      - uses: actions/setup-python@v7
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        if: steps.secrets.outputs.ready == 'true'
+        run: pip install -r requirements.txt
+
+      # Needs no connection: it only downloads dbt_utils.
+      - name: Install dbt packages
+        id: deps
+        if: steps.secrets.outputs.ready == 'true'
+        run: dbt deps
+
+      # WHAT THE LOG MAY SHOW. This repository is public and so is this log.
+      # dbt's normal output names schemas and models only. Its ERROR output
+      # can carry more: with a wrong HTTP path it prints the numeric
+      # workspace id, which is not one of the secrets, so GitHub would not
+      # mask it. Every dbt command below is therefore piped through `sed`,
+      # which blanks any run of 12 or more digits (-u: line by line, so the
+      # log still arrives as dbt prints it). `dbt debug` is never run here:
+      # it prints the host and the HTTP path on purpose. logs/ and target/
+      # are not uploaded as artifacts for the same reason.
+
+      # Start from empty schemas, whatever an earlier run left behind (a run
+      # that was killed before its cleanup). A leftover fact table would turn
+      # the "first build" below into an incremental one.
+      - name: Drop leftover schemas
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_CATALOG: ${{ vars.DATABRICKS_CATALOG }}
+        run: dbt run-operation drop_ci_schemas --target ci 2>&1 | sed -u -E 's/[0-9]{12,}/[digits]/g'
+
+      # Seeds, snapshots, models, data tests and unit tests, in DAG order,
+      # into empty schemas: every table is created from scratch, the
+      # snapshots take their first picture, and the fact is a full build.
+      - name: Build and test (first run, empty schemas)
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_CATALOG: ${{ vars.DATABRICKS_CATALOG }}
+        run: dbt build --target ci 2>&1 | sed -u -E 's/[0-9]{12,}/[digits]/g'
+
+      # The same command again. Nothing has changed in bronze, so the result
+      # must be the same, but the code that runs is different: the fact's
+      # table now exists, so it takes its INCREMENTAL branch and merges (zero
+      # rows), and the snapshots compare against what they stored. The first
+      # run alone would never execute those paths on the warehouse.
+      - name: Build and test (second run, incremental)
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_CATALOG: ${{ vars.DATABRICKS_CATALOG }}
+        run: dbt build --target ci 2>&1 | sed -u -E 's/[0-9]{12,}/[digits]/g'
+
+      # always(): also when a build step above failed or the run was
+      # cancelled, so a red build does not leave three schemas behind. It is
+      # tied to the install having SUCCEEDED: if dbt could not be installed,
+      # nothing was built, there is nothing to drop, and a second error from
+      # a missing `dbt` command would only bury the real one. The macro
+      # refuses any target but ci and any prefix that does not start with ci.
+      - name: Drop the pull request's schemas
+        if: always() && steps.deps.outcome == 'success'
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_CATALOG: ${{ vars.DATABRICKS_CATALOG }}
+        run: dbt run-operation drop_ci_schemas --target ci 2>&1 | sed -u -E 's/[0-9]{12,}/[digits]/g'
