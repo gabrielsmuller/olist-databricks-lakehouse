@@ -522,6 +522,18 @@ fix is to wait and start it again.
 | `--run next`: **2018-07 landed** | orders 6,292, items 7,092, payments 6,507, reviews 6,269, each equal to the manifest. dbt: 405 pass, 89 s; **the fact merged 7,092 inserted, 0 updated** |
 | `verify-incremental.ps1 -IncrementalSchema gold` | **EQUAL: 105,401 rows in both, 0 different, 0 only in one side.** Exit code 0, 120 s |
 
+**Run after the review of the pull request (8 December, later the same day):**
+
+| Step | Result |
+|------|--------|
+| Redeploy without `--branch` | Job updated, branch and pause state kept. Read back from the workspace: `max_retries` 0, `retry_on_timeout` false, `disable_auto_optimization` true, `max_concurrent_runs` 1, schedule paused |
+| `--run plan` with the new landing checks | Named **2018-08** (6,512 orders, 7,248 items, 6,698 payments, 6,487 reviews), changed nothing. dbt: 405 pass, 104 s |
+| A run started with an invalid `land` value | The landing task failed once (**attempt 0 only, no retry**), the dbt task was skipped. The script rejects the value before touching Spark, so nothing could be loaded |
+| `deploy_job.py --unpause` while the job follows the branch | Refused, nothing changed |
+| `drop_ci_schemas` with `dry_run` on 16 prefixes | `ci`, `ci_pr42`, `ci_manual`, `verify`, `verify_2` and `CI_Upper` (as `ci_upper`) accepted; `dev`, `prod`, `default`, `gold`, `cidev`, `verifyx`, `ci-x`, `ci_`, `dev_ci`, `ci_pr42_` refused; target `dev` refused |
+| `drop_ci_schemas` for real, prefix `ci_scratchtest`; `verify-incremental.ps1 -IncrementalSchema gold` | Both ran their drops. The verify script again: EQUAL, 105,401 rows, 0 different |
+| Bronze row counts afterwards | Unchanged: 92,909 / 105,401 / 97,168 / 92,718. 2018-08 was not landed |
+
 Prod after the landing:
 
 | | |
