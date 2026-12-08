@@ -7,7 +7,8 @@
 # reviewed in a pull request and rebuilt from the repository.
 #
 # The placeholders are filled in at deploy time and never committed:
-#   ${GIT_BRANCH}          the branch the job checks out (--branch, default main)
+#   ${GIT_BRANCH}          the branch the job checks out (--branch; without it
+#                          the job keeps its branch, and a new job gets main)
 #   ${DATABRICKS_CATALOG}  from the environment, like everything else here
 #   ${WAREHOUSE_ID}        looked up in the workspace by deploy_job.py
 #
@@ -90,9 +91,20 @@ tasks:
   #    It moves one month from the `upstream` volume into `landing` and loads
   #    it into bronze. If no month is left it does nothing and succeeds.
   #    {{job.parameters.x}} is filled in by Databricks when the run starts.
+  #
+  #    NEVER RETRIED. A task can be retried in two ways and both are switched
+  #    off here: max_retries (0 = never) and, on serverless, "auto
+  #    optimization", which retries a failed task by itself (seen on this
+  #    job's first run: one failure, two attempts). Loading data is the one
+  #    step where "try again" must be a person's decision: a retry after a
+  #    failure that came later than the month's last load would find that
+  #    month complete and land the NEXT one inside the same run.
   - task_key: land_next_month
     description: Land the next staged order month into bronze (or none, if none is left).
     environment_key: loader
+    max_retries: 0
+    retry_on_timeout: false
+    disable_auto_optimization: true
     spark_python_task:
       source: GIT
       python_file: ingestion/land_next_month.py

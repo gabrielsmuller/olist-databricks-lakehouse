@@ -1,8 +1,8 @@
 """Create or update the scheduled Databricks job from jobs/olist_pipeline.yml.
 
     . .\\scripts\\load-env.ps1
-    python scripts\\deploy_job.py                    # deploy; a new job starts paused
-    python scripts\\deploy_job.py --unpause          # deploy and switch the schedule on
+    python scripts\\deploy_job.py                    # deploy; a new job starts paused, on main
+    python scripts\\deploy_job.py --branch main --unpause   # follow main, schedule on
     python scripts\\deploy_job.py --pause            # deploy and switch the schedule off
     python scripts\\deploy_job.py --branch my-branch # the job checks out another branch
     python scripts\\deploy_job.py --run plan         # deploy, then start one run and wait
@@ -17,10 +17,17 @@ The script is safe to repeat. It looks for a job with the name in the YAML:
 if there is one it is overwritten with these settings (its run history is
 kept), otherwise it is created. It refuses to guess if two jobs have the name.
 
-Two settings are deliberately NOT taken from the YAML when the job exists,
+Three settings are deliberately kept as they are when the job exists,
 because they are decisions made at the keyboard and a routine redeploy must
-not undo them: whether the schedule is paused (changed only by --pause or
---unpause) and the failure e-mail (changed only by setting OLIST_NOTIFY_EMAIL).
+not undo them: the branch the job checks out (changed only by --branch),
+whether the schedule is paused (changed only by --pause or --unpause) and the
+failure e-mail (changed only by setting OLIST_NOTIFY_EMAIL).
+
+One combination is refused: a schedule that is ON while the job follows a
+branch other than main. A feature branch is for runs started by hand; on a
+schedule it would keep landing months with code that is not merged, and
+would break the day the branch is deleted. --allow-scheduled-branch overrides
+the refusal for the rare case where that is wanted.
 
 Credentials come from the same environment variables as everything else
 (DATABRICKS_HOST, DATABRICKS_TOKEN, DATABRICKS_CATALOG). The token is used
@@ -57,12 +64,21 @@ def require_env(name: str) -> str:
     return value
 
 
+def mask(text: str) -> str:
+    """Hide what identifies the workspace in text that is about to be printed.
+
+    Task logs and error messages come from Databricks and can name the host
+    or carry workspace, job and run ids (long runs of digits). A terminal
+    log gets pasted into issues and chats, so they are blanked here.
+    """
+    text = text.replace(os.environ.get("DATABRICKS_HOST", "\0"), "<host>")
+    return re.sub(r"[0-9]{9,}", "<id>", text)
+
+
 def safe_error(error: Exception) -> str:
     """Error text without the workspace details the SDK appends to messages."""
     text = re.split(r"\.?\s*Config:", str(error), maxsplit=1)[0]
-    text = text.replace(os.environ.get("DATABRICKS_HOST", "\0"), "<host>")
-    # Long digit runs are workspace, job or run ids.
-    return f"{type(error).__name__}: {re.sub(r'[0-9]{9,}', '<id>', text).strip()[:600]}"
+    return f"{type(error).__name__}: {mask(text).strip()[:600]}"
 
 
 def load_settings(branch: str, catalog: str, warehouse_id: str) -> dict:
@@ -89,8 +105,11 @@ def load_settings(branch: str, catalog: str, warehouse_id: str) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Create or update the scheduled Databricks job.")
-    parser.add_argument("--branch", default="main",
-                        help="Branch the job checks out on every run (default: main).")
+    parser.add_argument("--branch",
+                        help="Branch the job checks out on every run. Without it an existing "
+                             "job keeps its branch and a new job gets main.")
+    parser.add_argument("--allow-scheduled-branch", action="store_true",
+                        help="Allow the schedule to be on while the branch is not main.")
     schedule = parser.add_mutually_exclusive_group()
     schedule.add_argument("--unpause", action="store_true", help="Switch the schedule on.")
     schedule.add_argument("--pause", action="store_true", help="Switch the schedule off.")
@@ -100,11 +119,12 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="Print the settings that would be sent; connect to nothing.")
     args = parser.parse_args()
-    if not re.fullmatch(r"[A-Za-z0-9._/-]+", args.branch):
+    if args.branch is not None and not re.fullmatch(r"[A-Za-z0-9._/-]+", args.branch):
         sys.exit("--branch has characters a branch name should not have.")
 
     if args.dry_run:
-        settings = load_settings(args.branch, os.environ.get("DATABRICKS_CATALOG", "<catalog>"),
+        settings = load_settings(args.branch or "main",
+                                 os.environ.get("DATABRICKS_CATALOG", "<catalog>"),
                                  "<looked up at deploy time>")
         print(json.dumps(settings, indent=2))
         print("Dry run: nothing sent.")
@@ -125,7 +145,20 @@ def main() -> int:
         if len(warehouses) != 1:
             sys.exit(f"Expected exactly one SQL warehouse, found {len(warehouses)}.")
 
-        settings = load_settings(args.branch, catalog, warehouses[0].id)
+        # Read the job as it is now, before deciding anything: the branch,
+        # the pause state and the failure e-mail are kept unless this call
+        # changes them (see the top of this file).
+        name = yaml.safe_load(JOB_FILE.read_text(encoding="utf-8"))["name"]
+        matches = [job for job in workspace.jobs.list(name=name) if job.settings.name == name]
+        if len(matches) > 1:
+            sys.exit(f"{len(matches)} jobs are named {name!r}. Delete the extras in the "
+                     "Jobs UI, then deploy again.")
+        current = workspace.jobs.get(matches[0].job_id).settings if matches else None
+        current_branch = (current.git_source.git_branch
+                          if current and current.git_source else None)
+        branch = args.branch or current_branch or "main"
+
+        settings = load_settings(branch, catalog, warehouses[0].id)
 
         # The landing task loads into DATABRICKS_CATALOG; the dbt task builds
         # in the catalog written in its profile. They must be the same one.
@@ -135,15 +168,6 @@ def main() -> int:
             sys.exit(f"jobs/dbt_profile/profiles.yml builds in catalog {profile_catalog!r} but "
                      "DATABRICKS_CATALOG is another. Edit the profile to match.")
 
-        name = settings["name"]
-        matches = [job for job in workspace.jobs.list(name=name) if job.settings.name == name]
-        if len(matches) > 1:
-            sys.exit(f"{len(matches)} jobs are named {name!r}. Delete the extras in the "
-                     "Jobs UI, then deploy again.")
-
-        # Pause state and failure e-mail: keep what the existing job has,
-        # unless this call says otherwise (see the top of this file).
-        current = workspace.jobs.get(matches[0].job_id).settings if matches else None
         if args.unpause or args.pause:
             settings["schedule"]["pause_status"] = "UNPAUSED" if args.unpause else "PAUSED"
         elif current and current.schedule and current.schedule.pause_status:
@@ -157,6 +181,15 @@ def main() -> int:
             }
             notify = "kept"
 
+        # The one refused combination: schedule on, branch not main.
+        if (settings["schedule"]["pause_status"] == "UNPAUSED" and branch != "main"
+                and not args.allow_scheduled_branch):
+            sys.exit(f"Refused: the schedule would be ON while the job follows {branch!r}, "
+                     "not main. Nothing was changed. Deploy with --branch main, or with "
+                     "--pause, or add --allow-scheduled-branch if you mean it.")
+        if current_branch and current_branch != branch:
+            print(f"NOTE: the job's branch changes from {current_branch!r} to {branch!r}.")
+
         if matches:
             job_id = matches[0].job_id
             # "reset" replaces ALL settings of the job with the ones sent, so
@@ -169,7 +202,7 @@ def main() -> int:
             job_id = workspace.api_client.do("POST", "/api/2.2/jobs/create",
                                              body=settings)["job_id"]
             print(f"Created job {name!r}.")
-        print(f"  branch: {args.branch}   schedule: {settings['schedule']['quartz_cron_expression']} "
+        print(f"  branch: {branch}   schedule: {settings['schedule']['quartz_cron_expression']} "
               f"{settings['schedule']['timezone_id']}, {settings['schedule']['pause_status']}   "
               f"failure e-mail: {('kept' if notify == 'kept' else 'set') if notify else 'not set'}")
 
@@ -203,7 +236,7 @@ def main() -> int:
             text = (output.logs or "") + (("\n" + output.error) if output.error else "")
             if text.strip():
                 print(f"\n----- {task.task_key} (last lines) -----")
-                print("\n".join(text.strip().splitlines()[-40:]))
+                print(mask("\n".join(text.strip().splitlines()[-40:])))
         print(f"\nRun finished: {result}")
         return 0 if result == "SUCCESS" else 1
     except Exception as error:  # noqa: BLE001 - print a safe message, then fail

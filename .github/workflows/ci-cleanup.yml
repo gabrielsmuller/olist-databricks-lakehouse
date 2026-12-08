@@ -33,26 +33,34 @@ jobs:
       group: ci-warehouse-${{ github.event.pull_request.number }}
       cancel-in-progress: false
 
+    # As in ci.yml: the secrets go only to the steps that use them.
     env:
-      DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
-      DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
-      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
-      DATABRICKS_CATALOG: ${{ secrets.DATABRICKS_CATALOG }}
       DBT_CI_SCHEMA: ci_pr${{ github.event.pull_request.number }}
       DO_NOT_TRACK: "1"
 
     steps:
-      - name: Check that the secrets are set
+      - name: Check that the connection settings are set
         id: secrets
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_CATALOG: ${{ vars.DATABRICKS_CATALOG }}
         run: |
-          if [ -n "$DATABRICKS_HOST" ] && [ -n "$DATABRICKS_HTTP_PATH" ] \
-              && [ -n "$DATABRICKS_TOKEN" ] && [ -n "$DATABRICKS_CATALOG" ]; then
+          set_count=0
+          for value in "$DATABRICKS_HOST" "$DATABRICKS_HTTP_PATH" "$DATABRICKS_TOKEN" "$DATABRICKS_CATALOG"; do
+            if [ -n "$value" ]; then set_count=$((set_count + 1)); fi
+          done
+          if [ "$set_count" -eq 4 ]; then
             echo "::add-mask::${DATABRICKS_HTTP_PATH##*/}"
             echo "::add-mask::${DATABRICKS_HOST%%.*}"
             echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Cleanup skipped: the DATABRICKS_* repository secrets are not all set."
+          elif [ "$set_count" -eq 0 ]; then
+            echo "::warning::Cleanup skipped: none of the DATABRICKS_* settings is configured (docs/SETUP.md step 10)."
             echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Only $set_count of the 4 DATABRICKS_* settings are configured. Set all of DATABRICKS_HOST, DATABRICKS_HTTP_PATH, DATABRICKS_TOKEN (secrets) and DATABRICKS_CATALOG (variable); see docs/SETUP.md step 10."
+            exit 1
           fi
 
       # The BASE branch (main), not the pull request's code: after a merge
@@ -79,4 +87,9 @@ jobs:
 
       - name: Drop the pull request's schemas
         if: steps.secrets.outputs.ready == 'true'
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_CATALOG: ${{ vars.DATABRICKS_CATALOG }}
         run: dbt run-operation drop_ci_schemas --target ci 2>&1 | sed -u -E 's/[0-9]{12,}/[digits]/g'
