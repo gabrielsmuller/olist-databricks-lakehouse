@@ -1,0 +1,40 @@
+# The dbt profile used ONLY by the scheduled Databricks job
+# (jobs/olist_pipeline.yml, `profiles_directory`). Local work and CI use the
+# profiles.yml in the repository root.
+#
+# WHY A SECOND FILE. A dbt task that is given no profile gets one generated
+# by Databricks, and its target is named `databricks_cluster` (seen in a test
+# run). macros/generate_schema_name.sql writes the bare silver / gold /
+# snapshots schemas only for a target named `prod`; any other name is
+# treated as a sandbox and prefixed. So the job needs a profile whose target
+# is called prod.
+#
+# WHY NOT THE ROOT profiles.yml. That one reads DATABRICKS_HOST,
+# DATABRICKS_HTTP_PATH and DATABRICKS_TOKEN. None of them exists inside a
+# job. Databricks sets three variables of its own for a dbt task instead:
+#
+#   DBT_HOST           the workspace the job runs in
+#   DBT_ACCESS_TOKEN   a short-lived token for this run, acting as the job's
+#                      owner. It is created when the run starts and is never
+#                      stored anywhere: this is why the job needs no secret
+#   DBT_WAREHOUSE_ID   the task's warehouse_id
+#
+# So no value in this file identifies a workspace, and there is nothing in
+# it to keep secret.
+
+olist:
+  target: prod
+  outputs:
+    prod:
+      type: databricks
+      host: "{{ env_var('DBT_HOST') }}"
+      # The HTTP path of a SQL warehouse always has this form.
+      http_path: "/sql/1.0/warehouses/{{ env_var('DBT_WAREHOUSE_ID') }}"
+      token: "{{ env_var('DBT_ACCESS_TOKEN') }}"
+      # The catalog every Free Edition workspace is created with
+      # (docs/SETUP.md step 2). Change it here if yours differs.
+      catalog: workspace
+      # Only the fallback for a node with no +schema; every model, seed and
+      # snapshot in this project has one (dbt_project.yml).
+      schema: default
+      threads: 4
