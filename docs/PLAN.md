@@ -94,13 +94,13 @@ review session with fresh context. Phases run one at a time because they share f
 | 6 | Automation | Scheduled Databricks job, defined as code, that lands the next month and builds prod; GitHub Actions running `dbt build` on each pull request | Jobs and tasks, job parameters, serverless environments, idempotent landing, CI for data, secrets and forks, slim CI with `state:modified` (explained, not added) |
 | 7 | Output | Dashboard (sales by month, delivery delays, review scores); README with architecture diagram | AI/BI dashboards, presenting a project |
 
-**Status (8 December 2026):** phases 1 to 5b are merged; 6 is in review and **not
-finished**. Its code is written (job, landing inside the workspace, CI, docs) and its
-pre-flight tests passed, but the workspace stopped accepting work before the job could
-be deployed: `prod` has not been built and no month has landed through the job
-([AUTOMATION.md](AUTOMATION.md#what-was-run-and-what-was-not)). Bronze holds purchases
-through 2018-06 and change batches 1 and 2. Four months (2018-07 to 2018-10) are
-staged in the `upstream` volume, waiting for the job.
+**Status (8 December 2026):** phases 1 to 5b are merged; 6 is in review. The scheduled
+job is deployed with its schedule paused, `prod` (`silver`, `gold`, `snapshots`) is
+built, and 2018-07 was landed by a run of the job: bronze holds purchases through
+2018-07 and change batches 1 and 2, and the prod fact (105,401 rows) was proved equal
+to a full rebuild. Three months (2018-08 to 2018-10) wait in the `upstream` volume for
+the schedule. The warehouse build in GitHub Actions has not run yet: the repository
+secrets are not set ([AUTOMATION.md](AUTOMATION.md#what-was-run-and-what-was-not)).
 
 Phase 5 was split in two pull requests because history and incremental loading each
 change how the fact is built, and each is easier to review and to study alone. 5a

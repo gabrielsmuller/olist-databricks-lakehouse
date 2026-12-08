@@ -8,13 +8,11 @@ adds two things that run without anyone typing a command:
 - a **GitHub Actions workflow** that builds and tests the whole project on the
   warehouse for every pull request, in schemas of the pull request's own.
 
-> **Status on 8 December 2026: written, partly run.** The pre-flight tests ran on
-> 4 December and are reported under [What was run](#what-was-run-and-what-was-not).
-> Then the workspace stopped accepting work: the warehouse would not start, new job
-> runs were refused and a job could not be created
-> ([the error messages](#the-workspace-stopped-accepting-work)). So the job in this
-> page **has not been deployed or run**, `prod` **has not been built**, and 2018-07
-> **has not landed**. Everything below that has not been run says so.
+> **Status on 8 December 2026.** The job is deployed (schedule paused), `prod` is built,
+> and 2018-07 was landed by a run of the job. The prod fact was then compared with a
+> rebuild from scratch: 105,401 rows, 0 different. The warehouse half of CI has **not**
+> run on GitHub, because the repository secrets are not set. The full list is under
+> [What was run](#what-was-run-and-what-was-not).
 
 ## The pieces
 
@@ -125,8 +123,8 @@ and not through the task's `profiles_directory` setting. The API documents that
 setting as allowed only when the task has no `warehouse_id`, and the task must keep
 its `warehouse_id`: the three variables were seen on a task that had one. The same
 documentation says a generated profile "can be overridden on a per-command basis by
-using the `--profiles-dir` command line argument". **This combination is the first
-thing to prove when the job runs**: it is taken from the documentation, not from a run.
+using the `--profiles-dir` command line argument". The runs of 8 December confirmed
+it: with both in place dbt built into `silver`, `gold` and `snapshots`.
 
 ### Landing inside the workspace
 
@@ -174,13 +172,20 @@ the run if they differ.
 Note the second row: after a failed build the next run lands another month. If you
 want the build fixed first, start a run with `land` set to `none`.
 
-**Checked in the pre-flight**, on a scratch table: `COPY INTO` through `spark.sql` on
-serverless works; it writes `_source_file` in the same form the warehouse wrote into
-bronze (`dbfs:/Volumes/...`); all rows of one statement share one `_ingested_at`; a
-file loaded by one run is skipped by a later run. **Not checked**: that the *warehouse*
-skips a file loaded from job compute, and the reverse. The list of loaded files lives
-in the Delta table, not in the compute, so it should; the check was next when the
-workspace stopped.
+**Checked on a scratch table**, before the job touched bronze: `COPY INTO` through
+`spark.sql` on serverless works; it writes `_source_file` in the same form the
+warehouse wrote into bronze (`dbfs:/Volumes/...`); all rows of one statement share one
+`_ingested_at`; a file loaded by one run is skipped by a later run; and the
+**warehouse** skips a file that job compute loaded (0 rows inserted). The list of
+loaded files lives in the Delta table, not in the compute. The reverse direction (job
+compute skipping a file the warehouse loaded) was not run.
+
+**A trap met on the first run.** The script ended with `sys.exit(main())`, the usual
+way to end a Python program. A Databricks Python task runs the file inside IPython,
+where even `sys.exit(0)` surfaces as a `SystemExit` exception, and the task was marked
+failed although it had printed "nothing landed" and done nothing wrong. The dbt task
+was skipped (`UPSTREAM_FAILED`) and Databricks retried the landing task once by
+itself. The script now exits only with a non-zero code and otherwise simply ends.
 
 ### Parameters: three ways to run
 
@@ -223,7 +228,7 @@ the UI the same is **Run now with different parameters**.
 
 In order, one per successful scheduled run, from the first Monday after the schedule
 is unpaused: 2018-08 (6,512 orders), then 2018-09 (16), then 2018-10 (4, no items).
-2018-07 is meant to be landed first by a manual run
+2018-07 was landed by a manual run on 8 December
 ([first deployment](#first-deployment)). After 2018-10 the job only builds.
 
 ### Change batches stay manual
@@ -269,7 +274,10 @@ python scripts\deploy_job.py --branch phase-6-automation --run next
 .\scripts\verify-incremental.ps1 -IncrementalSchema gold
 ```
 
-1. Stage the months (done).
+This sequence was run on 8 December; the results are under
+[What was run](#what-was-run-and-what-was-not).
+
+1. Stage the months.
 2. `--run none`: the first prod build, with nothing landed. It proves the dbt task,
    the profile and the `prod` schemas before anything irreversible. The fact is
    created in full; no `--full-refresh` is needed.
@@ -328,7 +336,8 @@ covered by unit tests.
   ([ci-cleanup.yml](../.github/workflows/ci-cleanup.yml), for runs that died before
   their own cleanup). The macro behind all three,
   [drop_ci_schemas](../macros/drop_ci_schemas.sql), refuses any target but `ci`.
-- **Timeout 30 minutes.** Two builds took 288 and 242 seconds in the pre-flight.
+- **Timeout 30 minutes.** Two builds took 288 and 242 seconds from the PC in the
+  pre-flight.
 - **Nothing is uploaded.** `logs/` and `target/` hold compiled SQL with the catalog
   name and, in the debug log, connection details. They stay on the runner.
 
@@ -383,8 +392,8 @@ dbt build --target ci --select state:modified+ --defer --state prod-state/
   that manifest describes, the prod one, so the unchanged upstream models need not be
   rebuilt in the pull request's schemas.
 
-It was not added, for two reasons. First, it cannot be run until prod exists. Second,
-it would replace the property the full build has today, that every pull request proves
+It was not added. When CI was written prod did not exist yet, so the deferred build
+could not be run; and it would replace the property the full build has today, that every pull request proves
 the project builds from nothing; at 26 models and under ten minutes that is worth more
 than the minutes saved.
 
@@ -405,32 +414,40 @@ since the last run does not exist in prod yet and a deferred `ref()` to it would
   used up, compute stops until the next day. Databricks does not publish the number.
 - **One warehouse, 2X-Small.** A CI build and a scheduled run at the same time share
   it and both slow down. Neither breaks: they write different schemas.
-- **A scheduled run** is the landing task (serverless job compute) plus the dbt task
-  (installing dbt, then the build; a full build took four to five minutes from the
-  PC). The job has not been timed, because it has not run.
+- **A run of the job** took about three and a half minutes on 8 December: 30 to 60
+  seconds for the landing task (serverless job compute) and two and a half minutes for
+  the dbt task, of which the build itself was 89 to 111 seconds. That is faster than
+  the same build from the PC (four to five minutes), which pays a network round trip
+  for each of its 406 nodes.
 - **A pull request** costs two builds, about nine minutes of the warehouse.
 - **At most five job tasks at once**; this job has two, one after the other.
 - **GitHub Actions** is free for public repositories.
 
-### The workspace stopped accepting work
+### Free Edition can switch compute off
 
-On 8 December, four days after the pre-flight (two builds of under five minutes each and
-one small job), the workspace answered:
+It happened during this phase. On the morning of 8 December, four days after the
+pre-flight (two builds of under five minutes each and one small job), the workspace
+answered:
 
 | Action | Answer |
 |--------|--------|
-| Start the SQL warehouse | `BAD_REQUEST: Cannot create the resource, please try again later.` |
+| Start the SQL warehouse, or connect with dbt | `BAD_REQUEST: Cannot create the resource, please try again later.` |
 | Submit a job run | `Triggering new runs for organization <id> is currently disabled temporarily.` |
 | Create a job | `PermissionDenied: Organization <id> has been cancelled or is not active yet` |
 
 Reading still worked (listing jobs, warehouses and files), and so did uploading files
-to a volume. The cause is not known from the outside: it may be the quota, or the
-account's state. It is the reason this phase's deployment is unfinished, and a
-reminder that a pipeline on a free tier can stop for reasons the repository cannot see.
+to a volume. Some hours later everything worked again, with nothing changed on this
+side. Databricks does not say what triggers it; the quota is the likely cause, and
+the third message reads more alarming than it turned out to be.
+
+What it means for the pipeline: a scheduled run that falls in such a window does not
+start, or fails at once, and lands nothing. Nothing is lost, because the next run
+picks the same month. In CI the build fails with the first message. In both cases the
+fix is to wait and start it again.
 
 ## What was run, and what was not
 
-**Run:**
+**Run, pre-flight (4 December):**
 
 | What | Result |
 |------|--------|
@@ -439,34 +456,64 @@ reminder that a pipeline on a free tier can stop for reasons the repository cann
 | The same build again | 405 pass, 1 no-op, 242 s. The fact ran incrementally |
 | Throwaway job: dbt task from the public repository on serverless | `dbt deps`, compile and `ls` succeeded in 79 s with no stored credential |
 | Throwaway notebook on serverless | Volume read and write, `COPY INTO` and its skip-already-loaded behaviour, as described above |
-| `stage_upstream.py` | 15 files staged; repeat uploads 0; landed month refused |
-| `land_next_month.py`: the month-picking function | Unit-checked on a made-up manifest, on the PC |
-| `deploy_job.py --dry-run`; both workflows parsed as YAML; `dbt parse` on `ci`, `prod` and the job's profile | Pass. The job's profile resolves the fact to `gold` |
 | dbt failure output searched for secrets | Table above |
+
+**Run, deployment (8 December), all through `scripts/deploy_job.py`:**
+
+| Step | Result |
+|------|--------|
+| `stage_upstream.py --from 2018-07` | 15 files staged; a repeat uploads 0; `--from 2018-06` refused |
+| Deploy | Job created, schedule paused; later deploys updated it and left it paused |
+| `--run none`, first attempt | **Failed**: the `sys.exit(0)` trap described above. Nothing landed, nothing built |
+| `--run none`: the first prod build | Green in 3 min 19 s. dbt: 406 nodes, 405 pass, 1 no-op, 111 s. `silver`, `gold`, `snapshots` created; fact 98,309 rows |
+| `--run plan` | Named 2018-07 and its four files, changed nothing. dbt: 405 pass, 98 s; the fact merged 0 rows |
+| `--run next`: **2018-07 landed** | orders 6,292, items 7,092, payments 6,507, reviews 6,269, each equal to the manifest. dbt: 405 pass, 89 s; **the fact merged 7,092 inserted, 0 updated** |
+| `verify-incremental.ps1 -IncrementalSchema gold` | **EQUAL: 105,401 rows in both, 0 different, 0 only in one side.** Exit code 0, 120 s |
+
+Prod after the landing:
+
+| | |
+|---|---|
+| Bronze | orders 92,909; items 105,401; payments 97,168; reviews 92,718 |
+| `gold.fct_order_items` | 105,401 rows; item prices 12,736,812.37; freight 2,103,265.94; allocated payments 14,842,882.60; 3 rows with no allocation; latest purchase 2018-07-31; **0 rows on the unknown member** |
+| July in the fact | 7,092 items of 6,273 orders (19 of the month's 6,292 orders have no item) |
+| `gold.obt_orders` | 92,909 |
+| Dimensions | `dim_customer` 89,820; `dim_seller` 3,136; `dim_product` 33,012; `dim_date` 1,827 |
+| Snapshots | `snap_sellers` 3,095; `snap_products` 32,951: one row per id, as expected of snapshots born after both change batches |
+| First rows on the batch-2 versions (valid from 2018-07-01) | 26 items of moved sellers (2,865.06 BRL) and 5 items of re-categorised products (1,177.97 BRL) |
+
+The Delta history of the prod fact is short and tells the story: version 0 is the
+create (98,309 rows), versions 1 to 10 set its constraints, version 11 is the merge of
+the plan run (0 rows), version 13 the merge of the landing (7,092).
+
+Also run: the month-picking function on a made-up manifest;
+`deploy_job.py --dry-run`; both workflows on GitHub for this pull request ("Parse and
+lint" green; "Build on warehouse" passed with the missing-secrets warning and built
+nothing, as designed); the leftover `ci_preflight_*` and scratch schemas dropped.
 
 **Not run:**
 
-- The job itself: `deploy_job.py` beyond `--dry-run`, `land_next_month.py` on Spark,
-  the dbt task with `--profiles-dir jobs/dbt_profile` next to a `warehouse_id`
-  (including whether `DBT_HOST` is in the form dbt-databricks accepts), a
-  `spark_python_task` from a git source.
-- `load_bronze.py` loading through the warehouse since `olist_common.py` was changed
-  (the SQL connection now opens on first use, and the `COPY INTO` text moved into a
-  function). Its `--dry-run` passes and the statement was compared, byte for byte,
-  with the one the previous version builds; the upload path ran during staging.
-- **The first prod build, the 2018-07 landing, and the equality check on prod.**
-- The warehouse job in GitHub Actions (the secrets were not set), the cleanup
-  workflow, and the `::add-mask::` lines.
-- `drop_ci_schemas` after the pre-flight: `ci_preflight_silver`, `ci_preflight_gold`,
-  `ci_preflight_snapshots` and a scratch schema `preflight_scratch` are probably still
-  in the catalog. To remove them once the warehouse starts:
-  `$env:DBT_CI_SCHEMA='ci_preflight'; dbt run-operation drop_ci_schemas --target ci`,
-  and `drop schema if exists workspace.preflight_scratch cascade` in the SQL editor.
-- Job failure e-mails.
+- **The warehouse build in GitHub Actions.** The repository secrets are not set. With
+  it: the cleanup-on-close workflow, the `::add-mask::` lines, and a search of a real
+  Actions log for the host or ids.
+- **A scheduled run.** All runs were started by hand; the schedule is paused until the
+  pull request is merged, because the job would otherwise keep following this branch.
+- **A landing that fails half-way, on the job.** The recovery logic was checked on a
+  made-up manifest, not by breaking a real run.
+- **The months 2018-08 to 2018-10**, including 2018-10 with no items file.
+- **`load_bronze.py` loading through the warehouse** since `olist_common.py` was
+  changed (the SQL connection now opens on first use, and the `COPY INTO` text moved
+  into a function). Its `--dry-run` passes, the statement is byte-identical to the one
+  the previous version builds, and the upload path ran during staging. Nothing was
+  landed from the PC in this phase, on purpose.
+- Job failure e-mails, and the job checking out `main` (it has only run this branch).
+- `dev` has not been built since the landing: `dev_gold.fct_order_items` still holds
+  98,309 rows and will catch up with 2018-07 on the next local `dbt build`.
 
 ## Next steps
 
-- Finish [the first deployment](#first-deployment) once the workspace accepts work.
+- After merging: `python scripts\deploy_job.py --unpause`, so the job follows `main`
+  and the schedule starts. Set the Actions secrets and read the first real CI build.
 - Slim CI, as described above.
 - A Databricks Asset Bundle in place of `deploy_job.py`, if the CLI is installed.
 - Publishing the dbt docs site (for example to GitHub Pages) is possible and optional.

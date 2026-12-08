@@ -95,8 +95,9 @@ Two things run without a command being typed, both explained in
   parse and lint, then `dbt build` twice on the warehouse in schemas of the pull
   request's own, which are dropped afterwards.
 
-The job has not been deployed yet and the warehouse half of CI has not run yet; the
-page above says exactly what was tested and what was not.
+The job is deployed and has landed 2018-07 into prod; the warehouse half of CI has
+not run yet, because the repository secrets are not set. The page above says exactly
+what was tested and what was not.
 
 ## Where things get built
 

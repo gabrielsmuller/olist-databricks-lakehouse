@@ -31,13 +31,13 @@ max_concurrent_runs: 1
 queue:
   enabled: true
 
-# A full dbt build takes four to five minutes from a PC (the job itself has
-# not been timed yet). A run that is still going after an hour is stuck; stop it instead of letting it hold the warehouse.
+# A run takes about three and a half minutes (8 December 2026). One that is
+# still going after an hour is stuck; stop it instead of letting it hold the warehouse.
 timeout_seconds: 3600
 
 # WHEN. Quartz cron has six fields: second minute hour day-of-month month
 # day-of-week. This is "09:00 UTC every Monday". Weekly and not daily on
-# purpose: only three months are left to land, each run costs several
+# purpose: only three months are left to land, each run costs a few
 # minutes of a small warehouse, and Free Edition stops all compute for the
 # day once its quota is used up.
 #
