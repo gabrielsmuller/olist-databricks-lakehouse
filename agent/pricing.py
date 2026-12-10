@@ -19,32 +19,40 @@ PRICES_SOURCE = "https://developers.openai.com/api/docs/pricing"
 # enough for this task is what the Phase 8b evaluation measures.
 DEFAULT_MODEL = "gpt-6-luna"
 
-# model id: (input, cached input, output)
-PRICES_PER_MILLION_TOKENS: dict[str, tuple[float, float, float]] = {
-    "gpt-6-luna": (0.10, 0.01, 0.50),
-    "gpt-6.1-terra": (1.00, 0.05, 5.00),
-    "gpt-6.2-sol": (2.00, 0.10, 10.00),
-    "gpt-6.2-astra": (8.00, 0.40, 40.00),
+# model id: (input, cached input, output, cache write kept for 30 minutes)
+PRICES_PER_MILLION_TOKENS: dict[str, tuple[float, float, float, float]] = {
+    "gpt-6-luna": (0.10, 0.01, 0.50, 0.125),
+    "gpt-6.1-terra": (1.00, 0.05, 5.00, 1.25),
+    "gpt-6.2-sol": (2.00, 0.10, 10.00, 2.50),
+    "gpt-6.2-astra": (8.00, 0.40, 40.00, 10.00),
 }
 
 
 def estimate_cost_usd(model: str, input_tokens: int, cached_input_tokens: int,
-                      output_tokens: int) -> float | None:
+                      output_tokens: int, cache_write_tokens: int = 0) -> float | None:
     """Estimated cost of the tokens, or None for a model not in the table.
 
     None, not zero: an unknown price must not look like a free run.
-    `input_tokens` is the total the API reports and includes the cached
-    ones, which are charged at the lower rate. Output tokens include the
-    model's reasoning tokens. Not counted: the separate charge the pricing
-    page lists for writing to the prompt cache, so a first request can cost
-    slightly more than estimated.
+    `input_tokens` is the total the API reports. Of it, the tokens read
+    from the prompt cache are charged at the lower cached rate and the
+    tokens written to the cache at the (slightly higher) cache-write rate;
+    the rest at the input rate. Output tokens include the model's reasoning
+    tokens.
+
+    ASSUMPTION, not verified against an invoice: that the cache-write
+    tokens the API reports are part of `input_tokens`, as the cached ones
+    are. If they are reported on top, this estimate is low by the
+    cache-write tokens times the input rate. The 30-minute cache-write rate
+    is used; the pricing page lists a higher one for a 12-hour cache, which
+    the agent does not ask for.
     """
     prices = PRICES_PER_MILLION_TOKENS.get(model)
     if prices is None:
         return None
-    input_price, cached_price, output_price = prices
-    uncached = max(input_tokens - cached_input_tokens, 0)
+    input_price, cached_price, output_price, cache_write_price = prices
+    plain = max(input_tokens - cached_input_tokens - cache_write_tokens, 0)
     cost = (
-        uncached * input_price + cached_input_tokens * cached_price + output_tokens * output_price
+        plain * input_price + cached_input_tokens * cached_price
+        + cache_write_tokens * cache_write_price + output_tokens * output_price
     ) / 1_000_000
     return round(cost, 6)

@@ -143,7 +143,7 @@ metrics:
     grain: order
     order_set: sales_orders
     from: gold.obt_orders as o
-    expression: sum(o.total_order_value) / count(*)
+    expression: try_divide(sum(o.total_order_value), count(*))
     filter: "o.order_status not in ('canceled', 'unavailable') and o.has_items"
     columns:
       gold.obt_orders: [total_order_value, order_status, has_items]
@@ -151,6 +151,10 @@ metrics:
     dashboard: Sales page, tile "Average order value"
     caveats:
       - Orders without items are excluded, so the ratio is exactly revenue / orders.
+      - >
+        try_divide returns NULL, not an error, when no order matches (an
+        added filter that selects nothing). Report that as "no orders", not
+        as zero.
 
   - id: freight_value
     name: Freight value
@@ -277,7 +281,7 @@ metrics:
     grain: order
     order_set: measured_deliveries
     from: gold.obt_orders as o
-    expression: count_if(o.is_late) / count(*)
+    expression: try_divide(count_if(o.is_late), count(*))
     filter: "o.has_delivery_measures"
     columns:
       gold.obt_orders: [is_late, has_delivery_measures]
@@ -291,6 +295,9 @@ metrics:
       - >
         Understated for the newest months: orders still in transit are left
         out, and those are the likeliest to be late.
+      - >
+        try_divide returns NULL, not an error, when no delivered order
+        matches. Report that as "no delivered orders", not as zero.
 
   - id: average_days_to_deliver
     name: Average days to deliver
@@ -531,6 +538,11 @@ dimensions:
       - >
         The delay or the score belongs to the whole order; with several
         sellers it cannot be pinned on one of them.
+      - >
+        Orders with no item rows have no seller, so they are in no group.
+        For average_review_score this leaves out the reviewed orders without
+        items (mostly unavailable or canceled ones): the groups cover fewer
+        orders than the ungrouped metric.
 
   - id: product_category_of_order
     name: Product category, for order-level ratios
@@ -554,6 +566,10 @@ dimensions:
       - >
         An order with items of two categories is counted in both. Valid for
         ratios and averages only; for revenue by category use item_revenue.
+      - >
+        Orders with no item rows have no category, so they are in no group.
+        For average_review_score this leaves out the reviewed orders without
+        items: the groups cover fewer orders than the ungrouped metric.
 
 not_available:
   - Profit, margin, cost of goods, cost of freight: the data has prices and freight charged, no costs.

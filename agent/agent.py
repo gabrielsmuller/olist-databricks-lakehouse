@@ -41,7 +41,7 @@ CONTEXT_MODES = ("search", "full")
 DEFAULT_CONTEXT_MODE = "search"
 DEFAULT_MAX_STEPS = 8            # requests to the model per question
 DEFAULT_MAX_OUTPUT_TOKENS = 4000  # per request, reasoning included
-MAX_TOOL_OUTPUT_CHARS = 6000     # of a query result sent back to the model
+MAX_TOOL_OUTPUT_CHARS = 6000     # of a query or search result sent back to the model
 PREVIEW_CHARS = 2000             # of a tool result kept in the trace
 
 RULES = """\
@@ -67,7 +67,10 @@ to false.
 5. SQL: Databricks SQL, one SELECT statement per call, tables written as \
 gold.<table>. Only the gold schema can be read. Aggregate in SQL; results are \
 cut at {max_rows} rows, so do not select raw rows to add up yourself. Let SQL \
-do the arithmetic, including ratios and differences.
+do the arithmetic, including ratios and differences. Inside a string, write an \
+apostrophe with a backslash ('sant\\'ana'), never doubled. For days between \
+dates use the precomputed day columns, or datediff(DAY, start, end) on DATE \
+values; the two-argument datediff is refused.
 6. Finish by calling final_answer. In `answer`: the figures with their units, \
 the period or filter you used, and in one sentence which rows count (for \
 example that canceled orders are excluded). Round only for display. Name any \
@@ -186,6 +189,7 @@ class SqlRun:
     rows: list[list[Any]] = field(default_factory=list)
     row_count: int = 0
     truncated: bool = False
+    cells_cut: bool = False       # a value was longer than the cell limit and was cut
     seconds: float = 0.0
 
 
@@ -194,6 +198,7 @@ class Usage:
     requests: int = 0
     input_tokens: int = 0          # includes cached_input_tokens
     cached_input_tokens: int = 0
+    cache_write_tokens: int = 0    # written to the prompt cache (billed at their own rate)
     output_tokens: int = 0         # includes reasoning_tokens
     reasoning_tokens: int = 0
 
@@ -218,8 +223,13 @@ class AgentResult:
 
     @property
     def grounded(self) -> bool:
-        """True when at least one query ran successfully."""
-        return any(run.ok for run in self.sql)
+        """True when at least one query that READ A GOLD TABLE ran successfully.
+
+        `select 14738387.06 as revenue` runs successfully too, and proves
+        nothing. This is still a weak word: it says the model looked at the
+        data, not that its answer is what the data says.
+        """
+        return any(run.ok and run.tables for run in self.sql)
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -242,23 +252,34 @@ def _safe_api_error(error: Exception) -> str:
 
 
 def _rows_for_model(columns: list[str], rows: list[list[Any]], truncated: bool,
-                    max_rows: int) -> str:
-    """A query result as the JSON text the model reads, within a size cap."""
-    payload: dict[str, Any] = {"columns": columns, "rows": rows, "row_count": len(rows)}
+                    max_rows: int, cells_cut: bool = False) -> str:
+    """A query result as the JSON text the model reads, within a size cap.
+
+    Every way the result was shortened is said in `notes`, one line each.
+    """
+    notes: list[str] = []
     if truncated:
-        payload["note"] = (
-            f"The query returned more than {max_rows} rows; only the first {max_rows} are "
-            "here. Aggregate or filter in SQL."
+        notes.append(
+            f"The query returned more than {max_rows} rows; only the first {max_rows} were "
+            "fetched. Aggregate or filter in SQL."
         )
+    if cells_cut:
+        notes.append(
+            "At least one value was too long and was cut (it ends with '[cut: ...]'). "
+            "Do not pack many rows into one value; aggregate in SQL."
+        )
+    payload: dict[str, Any] = {"columns": columns, "rows": rows, "row_count": len(rows)}
+    if notes:
+        payload["notes"] = list(notes)
     text = json.dumps(payload, ensure_ascii=False)
     kept = len(rows)
     while len(text) > MAX_TOOL_OUTPUT_CHARS and kept > 0:
         kept //= 2
         payload["rows"] = rows[:kept]
-        payload["note"] = (
-            f"Only the first {kept} of {len(rows)} returned rows are shown, for length. "
-            "Aggregate or filter in SQL."
-        )
+        payload["notes"] = notes + [
+            f"Only the first {kept} of the {len(rows)} fetched rows are shown here, for "
+            "length. Aggregate or filter in SQL."
+        ]
         text = json.dumps(payload, ensure_ascii=False)
     return text
 
@@ -334,24 +355,35 @@ class Agent:
                                error=f"refused: {error}"))
             return json.dumps({"error": f"Refused before running: {error}"})
         except WarehouseError as error:
-            runs.append(SqlRun(sql_submitted=sql, sql_executed=None, ok=False, error=str(error)))
+            runs.append(SqlRun(sql_submitted=sql, ok=False, error=str(error),
+                               sql_executed=getattr(error, "sql_executed", None)))
             return json.dumps({"error": str(error)})
+        cells_cut = bool(getattr(result, "cells_cut", False))
         runs.append(SqlRun(
             sql_submitted=result.sql_submitted, sql_executed=result.sql_executed, ok=True,
             tables=list(result.tables), columns=result.columns, rows=result.rows,
-            row_count=result.row_count, truncated=result.truncated, seconds=result.seconds,
+            row_count=result.row_count, truncated=result.truncated, cells_cut=cells_cut,
+            seconds=result.seconds,
         ))
-        return _rows_for_model(result.columns, result.rows, result.truncated, self.max_rows)
+        return _rows_for_model(result.columns, result.rows, result.truncated, self.max_rows,
+                               cells_cut)
 
     def _search_docs(self, arguments: dict) -> str:
         query = str(arguments.get("query", ""))
-        hits = self.index.search(query)
+        try:
+            hits = self.index.search(query)
+        except Exception as error:   # a search that breaks must not end the question
+            return json.dumps({"error": f"The search failed ({type(error).__name__}). "
+                                        "Try other words."})
         if not hits:
             return (
                 "No entry matches. Metric ids in the catalog: "
                 + ", ".join(self.index.metric_ids())
             )
-        return "\n\n".join(doc.text for doc in hits)
+        text = "\n\n".join(doc.text for doc in hits)
+        if len(text) > MAX_TOOL_OUTPUT_CHARS:
+            text = text[:MAX_TOOL_OUTPUT_CHARS] + "\n[cut for length; search with more specific words]"
+        return text
 
     # -- the loop ------------------------------------------------------------
 
@@ -380,6 +412,9 @@ class Agent:
                 "tools": [t for t in tools if t["name"] == "final_answer"] if last_step else tools,
                 "max_output_tokens": self.max_output_tokens,
             }
+            if last_step:
+                # The model must call a function, and only one is offered.
+                request["tool_choice"] = "required"
             if self.reasoning_effort:
                 request["reasoning"] = {"effort": self.reasoning_effort}
 
@@ -402,6 +437,8 @@ class Agent:
             usage.output_tokens += int(_get(reported, "output_tokens", 0) or 0)
             usage.cached_input_tokens += int(
                 _get(_get(reported, "input_tokens_details"), "cached_tokens", 0) or 0)
+            usage.cache_write_tokens += int(
+                _get(_get(reported, "input_tokens_details"), "cache_write_tokens", 0) or 0)
             usage.reasoning_tokens += int(
                 _get(_get(reported, "output_tokens_details"), "reasoning_tokens", 0) or 0)
 
@@ -431,6 +468,15 @@ class Agent:
                 break
 
             finished = False
+            names = [_get(call, "name") for call in calls]
+            if "final_answer" in names and len(calls) > 1:
+                # The answer was written before the results of the other
+                # calls in this response could be read.
+                warnings.append(
+                    "final_answer came in the same response as other tool calls "
+                    f"({', '.join(n for n in names if n != 'final_answer')}): "
+                    "the answer cannot be based on their results."
+                )
             for call in calls:
                 name = _get(call, "name")
                 try:
@@ -477,13 +523,18 @@ class Agent:
         unknown = [m for m in metrics_used if m not in known]
         if unknown:
             warnings.append(f"metrics_used names ids that are not in the catalog: {unknown}")
-        succeeded = any(run.ok for run in runs)
+        succeeded = any(run.ok and run.tables for run in runs)
         if answerable and not succeeded:
-            warnings.append("Marked answerable, but no query ran successfully: the answer is not grounded.")
+            warnings.append(
+                "Marked answerable, but no query that reads a gold table ran successfully: "
+                "the answer is not grounded."
+            )
         if answerable and succeeded and not metrics_used:
             warnings.append("No catalog metric was cited for the answer.")
         if any(run.truncated for run in runs):
             warnings.append("A query result was cut at the row limit.")
+        if any(run.cells_cut for run in runs):
+            warnings.append("A value in a query result was cut at the cell limit.")
 
         return AgentResult(
             question=question,
@@ -495,7 +546,8 @@ class Agent:
             context_mode=self.context_mode,
             usage=usage,
             estimated_cost_usd=estimate_cost_usd(
-                self.model, usage.input_tokens, usage.cached_input_tokens, usage.output_tokens),
+                self.model, usage.input_tokens, usage.cached_input_tokens, usage.output_tokens,
+                usage.cache_write_tokens),
             latency_seconds=round(time.perf_counter() - started, 3),
             model_seconds=round(model_seconds, 3),
             sql_seconds=round(sum(run.seconds for run in runs), 3),

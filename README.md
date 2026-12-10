@@ -8,7 +8,8 @@ tables, dbt turns them into a tested star schema with type 2 history and an
 incrementally loaded fact, a scheduled Databricks job lands the next month and
 rebuilds everything every week, GitHub Actions checks each pull request, and a
 dashboard defined as code reads the result. A small agent answers questions in plain
-language from the same tables, by writing SQL it is only allowed to read with.
+language from the same tables, by writing SQL that a check in its own code limits to
+reading gold.
 Everything but that agent runs on the free tier, with no cloud account and no bill. The documentation says where each figure was measured,
 and lists what was *not* verified next to what was.
 
@@ -219,7 +220,8 @@ The catalog holds 15 metrics and 10 dimensions, written from the dashboard's
 definitions, and a test compares every table and column it names with the dbt
 manifest and its filters with the dashboard's queries. `run_sql` parses each statement and
 refuses anything but a single `SELECT` on gold tables; **that check is a seat belt,
-not a security boundary**, and [AGENT.md](docs/AGENT.md#read-only-what-is-enforced-and-what-is-not)
+not a security boundary** (the agent still connects with the owner's read-write
+token), and [AGENT.md](docs/AGENT.md#read-only-what-is-enforced-and-what-is-not)
 says what would make it one.
 
 The catalog's formulas and the SQL check were run against the real warehouse, and

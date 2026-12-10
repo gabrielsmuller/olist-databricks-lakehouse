@@ -7,7 +7,9 @@ import unittest
 from unittest import mock
 
 from agent.sql_guard import SqlRejected
-from agent.warehouse import ConfigurationError, GoldWarehouse, WarehouseError, json_safe
+from agent.warehouse import (
+    MAX_CELL_CHARS, ConfigurationError, GoldWarehouse, WarehouseError, cap_cell, json_safe,
+)
 
 ENV = {
     "DATABRICKS_HOST": "dbc-abc123.cloud.example.invalid",
@@ -33,6 +35,35 @@ class JsonSafe(unittest.TestCase):
         self.assertEqual(json_safe(3), 3)
         self.assertEqual(json_safe(float("nan")), "nan")
         self.assertEqual(json_safe([decimal.Decimal("1.50")]), ["1.50"])
+
+
+class CellLimit(unittest.TestCase):
+
+    def test_short_values_are_untouched(self):
+        self.assertEqual(cap_cell("SP"), ("SP", False))
+        self.assertEqual(cap_cell(12), (12, False))
+        self.assertEqual(cap_cell([1, 2]), ([1, 2], False))
+        self.assertEqual(cap_cell(None), (None, False))
+
+    def test_long_text_is_cut_and_says_so(self):
+        value, cut = cap_cell("x" * 5000)
+        self.assertTrue(cut)
+        self.assertTrue(value.startswith("x" * MAX_CELL_CHARS))
+        self.assertIn("[cut: the value has 5000 characters]", value)
+        self.assertLess(len(value), MAX_CELL_CHARS + 60)
+
+    def test_long_array_is_cut(self):
+        value, cut = cap_cell([{"order_id": "a" * 32} for _ in range(100)])
+        self.assertTrue(cut)
+        self.assertIsInstance(value, str)
+
+    def test_whole_table_in_one_cell(self):
+        # select to_json(collect_list(struct(*))) from gold.dim_customer
+        wh = warehouse()
+        wh._execute = lambda statement: (["j"], [["[" + "{},".join(["x"] * 20000) + "]"]], False)
+        result = wh.run("select to_json(collect_list(struct(*))) as j from gold.dim_customer")
+        self.assertTrue(result.cells_cut)
+        self.assertLess(len(result.rows[0][0]), MAX_CELL_CHARS + 60)
 
 
 class Running(unittest.TestCase):
@@ -101,10 +132,91 @@ class Running(unittest.TestCase):
         with self.assertRaises(WarehouseError) as caught:
             wh.run("select 1 from gold.no_such_table")
         text = str(caught.exception)
+        # the statement that was sent travels with the error
+        self.assertEqual(caught.exception.sql_executed, "SELECT 1 FROM gold.no_such_table")
         self.assertIn("TABLE_OR_VIEW_NOT_FOUND", text)
         for hidden in ("dbc-abc123", "0123456789abcdef", "someone@example.com",
                        "placeholder-not-a-secret", "01f0aaaabbbbccccddddeeeeffff0000"):
             self.assertNotIn(hidden, text)
+
+
+class Reconnecting(unittest.TestCase):
+
+    def run_failing(self, error):
+        wh = warehouse()
+        connection = mock.Mock()
+        connection.cursor.side_effect = error
+        wh._connection = connection
+        with self.assertRaises(WarehouseError):
+            wh.run("select 1 from gold.dim_date")
+        return wh, connection
+
+    def test_connection_error_discards_the_connection(self):
+        class RequestError(Exception):
+            pass
+
+        wh, connection = self.run_failing(RequestError("session expired"))
+        self.assertIsNone(wh._connection)            # the next call reconnects
+        connection.close.assert_called_once()
+
+    def test_next_call_opens_a_new_connection(self):
+        wh, _ = self.run_failing(OSError("connection reset"))
+        cursor = mock.MagicMock()
+        cursor.__enter__.return_value = cursor
+        cursor.fetchmany.return_value = [(1,)]
+        cursor.description = [("n",)]
+        fresh = mock.Mock(cursor=lambda: cursor)
+        wh._connect = mock.Mock(return_value=fresh)
+        self.assertEqual(wh.run("select 1 as n from gold.dim_date").rows, [[1]])
+        wh._connect.assert_called_once()
+
+    def test_statement_error_keeps_the_connection(self):
+        class ServerOperationError(Exception):
+            pass
+
+        wh, connection = self.run_failing(ServerOperationError("[UNRESOLVED_COLUMN]"))
+        self.assertIs(wh._connection, connection)
+        connection.close.assert_not_called()
+
+    def test_broken_connection_that_cannot_be_closed(self):
+        wh = warehouse()
+        connection = mock.Mock()
+        connection.cursor.side_effect = OSError("gone")
+        connection.close.side_effect = OSError("gone")
+        wh._connection = connection
+        with self.assertRaises(WarehouseError):
+            wh.run("select 1 from gold.dim_date")
+        self.assertIsNone(wh._connection)
+
+
+class HostMasking(unittest.TestCase):
+
+    def check(self, host):
+        with mock.patch.dict(os.environ, {**ENV, "DATABRICKS_HOST": host}, clear=True):
+            wh = GoldWarehouse()
+        self.assertEqual(wh._host, "dbc-abc123.cloud.example.invalid")
+        text = wh.mask("failed at https://dbc-abc123.cloud.example.invalid/sql/1.0/warehouses/"
+                       "0123456789abcdef and again at dbc-abc123")
+        self.assertNotIn("dbc-abc123", text)
+        self.assertNotIn("example.invalid", text)
+        self.assertNotIn("0123456789abcdef", text)
+
+    def test_bare_host(self):
+        self.check("dbc-abc123.cloud.example.invalid")
+
+    def test_host_with_scheme_and_trailing_slash(self):
+        self.check("https://dbc-abc123.cloud.example.invalid/")
+        self.check("HTTPS://dbc-abc123.cloud.example.invalid")
+        self.check("dbc-abc123.cloud.example.invalid/")
+
+    def test_connects_to_the_bare_name(self):
+        with mock.patch.dict(os.environ, {**ENV, "DATABRICKS_HOST": "https://dbc-abc123.cloud.example.invalid/"},
+                             clear=True):
+            wh = GoldWarehouse()
+        fake_sql = mock.Mock()
+        with mock.patch.dict("sys.modules", {"databricks": mock.Mock(sql=fake_sql), "databricks.sql": fake_sql}):
+            wh._connect()
+        self.assertEqual(fake_sql.connect.call_args.kwargs["server_hostname"], "dbc-abc123.cloud.example.invalid")
 
 
 class Configuration(unittest.TestCase):

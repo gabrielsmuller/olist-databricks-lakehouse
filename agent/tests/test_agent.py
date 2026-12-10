@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from agent.agent import LAST_STEP_NOTE, Agent, tool_definitions
+from agent.agent import LAST_STEP_NOTE, MAX_TOOL_OUTPUT_CHARS, Agent, _rows_for_model, tool_definitions
 from agent.catalog import load_catalog, load_gold_models
 from agent.docs_index import DocsIndex
 from agent.sql_guard import check_sql
@@ -30,7 +30,7 @@ def call(name, arguments, call_id="call_1"):
 
 
 def response(*items, input_tokens=100, output_tokens=20, cached=0, reasoning=0, text="",
-             status="completed", incomplete_reason=None):
+             status="completed", incomplete_reason=None, cache_write=0):
     return SimpleNamespace(
         output=list(items),
         output_text=text,
@@ -38,7 +38,7 @@ def response(*items, input_tokens=100, output_tokens=20, cached=0, reasoning=0, 
         incomplete_details=SimpleNamespace(reason=incomplete_reason) if incomplete_reason else None,
         usage=SimpleNamespace(
             input_tokens=input_tokens, output_tokens=output_tokens,
-            input_tokens_details=SimpleNamespace(cached_tokens=cached),
+            input_tokens_details=SimpleNamespace(cached_tokens=cached, cache_write_tokens=cache_write),
             output_tokens_details=SimpleNamespace(reasoning_tokens=reasoning),
         ),
     )
@@ -68,18 +68,21 @@ class FakeWarehouse:
 
     max_rows = 200
 
-    def __init__(self, columns=("revenue_brl",), rows=(("14738387.06",),), fail_with=None):
+    def __init__(self, columns=("revenue_brl",), rows=(("14738387.06",),), fail_with=None,
+                 truncated=False, cells_cut=False):
         self.columns, self.rows, self.fail_with = list(columns), [list(r) for r in rows], fail_with
+        self.truncated, self.cells_cut = truncated, cells_cut
         self.statements = []
 
     def run(self, sql):
         checked = check_sql(sql)
         self.statements.append(checked.executed)
         if self.fail_with:
-            raise WarehouseError(self.fail_with)
+            raise WarehouseError(self.fail_with, sql_executed=checked.executed)
         return QueryResult(
             sql_submitted=checked.submitted, sql_executed=checked.executed, tables=checked.tables,
             columns=self.columns, rows=self.rows, row_count=len(self.rows), seconds=0.5,
+            truncated=self.truncated, cells_cut=self.cells_cut,
         )
 
 
@@ -232,6 +235,52 @@ class WhenThingsGoWrong(unittest.TestCase):
                          {"error": "ServerOperationError: boom"})
         self.assertFalse(result.grounded)
         self.assertIs(result.answerable, False)
+        # the statement that failed is on record, as it was sent
+        self.assertEqual(result.sql[0].sql_executed, check_sql(REVENUE_SQL).executed)
+        self.assertEqual(result.sql[0].error, "ServerOperationError: boom")
+
+    def test_query_that_reads_no_table_does_not_ground_an_answer(self):
+        for sql in ("select 14738387.06 as revenue_brl", "select * from values (1) as t(n)"):
+            client = FakeClient(
+                response(call("run_sql", {"sql": sql}, "c1")),
+                response(call("final_answer", FINAL, "c2")),
+            )
+            result = make_agent(client).ask("What is total revenue?")
+            self.assertTrue(result.sql[0].ok, msg=sql)
+            self.assertEqual(result.sql[0].tables, [])
+            self.assertFalse(result.grounded, msg=sql)
+            self.assertTrue(any("not grounded" in warning for warning in result.warnings), msg=sql)
+
+    def test_final_answer_in_the_same_response_as_its_query(self):
+        client = FakeClient(response(call("run_sql", {"sql": REVENUE_SQL}, "c1"),
+                                     call("final_answer", FINAL, "c2")))
+        result = make_agent(client).ask("What is total revenue?")
+        self.assertEqual(result.stopped, "final_answer")
+        self.assertTrue(any("same response as other tool calls (run_sql)" in warning
+                            for warning in result.warnings))
+
+    def test_search_that_raises_does_not_end_the_question(self):
+        client = FakeClient(
+            response(call("search_docs", {"query": "revenue"}, "c1")),
+            response(call("final_answer", {**FINAL, "answerable": False, "metrics_used": []}, "c2")),
+        )
+        agent = make_agent(client)
+        agent.index.search = lambda query: 1 / 0
+        result = agent.ask("x")
+        self.assertIn("The search failed (ZeroDivisionError)", client.requests[1]["input"][2]["output"])
+        self.assertEqual(result.stopped, "final_answer")
+
+    def test_search_output_is_capped(self):
+        client = FakeClient(
+            response(call("search_docs", {"query": "revenue"}, "c1")),
+            response(call("final_answer", {**FINAL, "answerable": False, "metrics_used": []}, "c2")),
+        )
+        agent = make_agent(client)
+        agent.index.search = lambda query: [SimpleNamespace(text="y" * 50000)]
+        agent.ask("x")
+        sent = client.requests[1]["input"][2]["output"]
+        self.assertLess(len(sent), MAX_TOOL_OUTPUT_CHARS + 100)
+        self.assertIn("cut for length", sent)
 
     def test_unanswerable_question(self):
         client = FakeClient(
@@ -293,8 +342,10 @@ class WhenThingsGoWrong(unittest.TestCase):
         )
         result = make_agent(client, max_steps=3).ask("x")
         last = client.requests[2]
-        # The last request offers only final_answer and says so.
+        # The last request offers only final_answer, requires a call, and says so.
         self.assertEqual([t["name"] for t in last["tools"]], ["final_answer"])
+        self.assertEqual(last["tool_choice"], "required")
+        self.assertNotIn("tool_choice", client.requests[0])
         self.assertEqual(last["input"][-1], {"role": "user", "content": LAST_STEP_NOTE})
         self.assertEqual(result.stopped, "final_answer")
         self.assertEqual(result.usage.requests, 3)
@@ -341,7 +392,55 @@ class WhenThingsGoWrong(unittest.TestCase):
         self.assertTrue(result.grounded)
 
 
+class NotesToTheModel(unittest.TestCase):
+
+    def test_no_note_when_nothing_was_shortened(self):
+        self.assertNotIn("notes", json.loads(_rows_for_model(["n"], [[1]], False, 200)))
+
+    def test_row_limit_and_length_are_both_said(self):
+        rows = [[f"category_{i:04d}", "1234567.89"] for i in range(200)]
+        sent = json.loads(_rows_for_model(["c", "v"], rows, True, 200))
+        self.assertEqual(len(sent["notes"]), 2)
+        self.assertIn("more than 200 rows", sent["notes"][0])
+        self.assertIn("Only the first", sent["notes"][1])
+        self.assertLess(len(sent["rows"]), 200)
+
+    def test_all_three(self):
+        rows = [["x" * 500 + "... [cut: the value has 9000 characters]"] for _ in range(200)]
+        text = _rows_for_model(["j"], rows, True, 200, cells_cut=True)
+        sent = json.loads(text)
+        self.assertEqual(len(sent["notes"]), 3)
+        self.assertIn("too long and was cut", sent["notes"][1])
+        self.assertLessEqual(len(text), MAX_TOOL_OUTPUT_CHARS)
+        self.assertGreater(len(sent["rows"]), 0)       # the model still sees something
+
+    def test_cut_cell_reaches_the_model_and_the_warnings(self):
+        warehouse = FakeWarehouse(columns=("j",), rows=(("x" * 500 + "... [cut: the value has 9000 characters]",),),
+                                  cells_cut=True, truncated=True)
+        client = FakeClient(
+            response(call("run_sql", {"sql": "select 1 from gold.obt_orders"}, "c1")),
+            response(call("final_answer", FINAL, "c2")),
+        )
+        result = make_agent(client, warehouse).ask("x")
+        sent = json.loads(client.requests[1]["input"][2]["output"])
+        self.assertEqual(len(sent["notes"]), 2)
+        self.assertTrue(result.sql[0].cells_cut)
+        self.assertTrue(any("cell limit" in warning for warning in result.warnings))
+        self.assertTrue(any("row limit" in warning for warning in result.warnings))
+
+
 class CostAndOptions(unittest.TestCase):
+
+    def test_cache_write_tokens_are_priced(self):
+        client = FakeClient(
+            response(call("run_sql", {"sql": REVENUE_SQL}, "c1"), input_tokens=10000, output_tokens=100,
+                     cache_write=9000),
+            response(call("final_answer", FINAL, "c2"), input_tokens=10500, output_tokens=100, cached=9000),
+        )
+        result = make_agent(client).ask("x")
+        self.assertEqual(result.usage.cache_write_tokens, 9000)
+        # plain (20500 - 9000 - 9000) * 0.10 + cached 9000 * 0.01 + written 9000 * 0.125 + output 200 * 0.50
+        self.assertAlmostEqual(result.estimated_cost_usd, (2500 * 0.10 + 90 + 1125 + 100) / 1e6, places=6)
 
     def test_unknown_model_has_no_cost(self):
         client = FakeClient(response(call("final_answer", {**FINAL, "answerable": False, "metrics_used": []})))
@@ -364,7 +463,8 @@ class CostAndOptions(unittest.TestCase):
         result = make_agent(client, warehouse).ask("x")
         sent = json.loads(client.requests[1]["input"][2]["output"])
         self.assertLess(len(sent["rows"]), 200)
-        self.assertIn("Only the first", sent["note"])
+        self.assertEqual(len(sent["notes"]), 1)
+        self.assertIn("Only the first", sent["notes"][0])
         self.assertEqual(result.sql[0].row_count, 200)        # the record keeps them all
 
 

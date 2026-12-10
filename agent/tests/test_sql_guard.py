@@ -47,6 +47,60 @@ class Accepts(unittest.TestCase):
     def test_configured_catalog_is_accepted(self):
         check_sql("select 1 from main.gold.obt_orders", catalog="main")
 
+    def test_query_in_parentheses(self):
+        checked = check_sql("(select order_id from gold.obt_orders) order by 1 limit 3")
+        self.assertEqual(checked.tables, ("gold.obt_orders",))
+
+    def test_hint_is_dropped_not_misread_as_a_table(self):
+        checked = check_sql("select /*+ BROADCAST(y) */ count(*) from gold.obt_orders as y")
+        self.assertNotIn("BROADCAST", checked.executed.upper())
+        self.assertEqual(checked.tables, ("gold.obt_orders",))
+
+    def test_common_functions_sqlglot_does_not_model(self):
+        check_sql("select format_number(sum(total_order_value), 2), make_date(2017, 1, 1), "
+                  "weekday(purchase_date), mean(review_score), std(review_score) from gold.obt_orders")
+
+    def test_lateral_explode_and_lateral_subquery(self):
+        check_sql("select t.n from gold.obt_orders lateral view explode(array(1, 2)) t as n")
+        check_sql("select z.n from gold.obt_orders as o, lateral "
+                  "(select count(*) as n from gold.fct_order_items as f where f.order_id = o.order_id) as z")
+
+    def test_clock_functions(self):
+        check_sql("select current_date(), current_timestamp(), current_timezone() from gold.dim_date")
+
+    def test_apostrophe_written_with_a_backslash_survives(self):
+        checked = check_sql(r"select count(*) from gold.obt_orders where customer_city = 'sant\'ana do livramento'")
+        self.assertIn(r"'sant\'ana do livramento'", checked.executed)
+        self.assertNotIn("CONCAT", checked.executed.upper())
+
+    def test_regenerated_text_of_date_functions(self):
+        """What is sent for the date functions a model is likely to write.
+
+        Pinned so that a sqlglot upgrade that starts rewriting one of them
+        shows up here, not as a wrong number.
+        """
+        cases = {
+            "datediff(DAY, purchase_date, delivered_date)": "DATEDIFF(DAY, purchase_date, delivered_date)",
+            "datediff(day, cast(purchased_at as date), cast(delivered_to_customer_at as date))":
+                "DATEDIFF(DAY, CAST(purchased_at AS DATE), CAST(delivered_to_customer_at AS DATE))",
+            "timestampdiff(HOUR, purchased_at, approved_at)": "TIMESTAMPDIFF(HOUR, purchased_at, approved_at)",
+            "date_trunc('month', purchased_at)": "DATE_TRUNC('MONTH', purchased_at)",
+            "trunc(purchase_date, 'MM')": "TRUNC(purchase_date, 'MM')",
+            "date_add(purchase_date, 3)": "DATE_ADD(purchase_date, 3)",
+            "add_months(purchase_date, 1)": "ADD_MONTHS(purchase_date, 1)",
+            "months_between(delivered_date, purchase_date)": "MONTHS_BETWEEN(delivered_date, purchase_date)",
+            "date_format(purchase_date, 'yyyy-MM')": "DATE_FORMAT(purchase_date, 'yyyy-MM')",
+            "to_date(purchased_at)": "TO_DATE(purchased_at)",
+            "year(purchase_date)": "YEAR(purchase_date)",
+            "extract(year from purchase_date)": "EXTRACT(YEAR FROM purchase_date)",
+            "dayofweek(purchase_date)": "DAYOFWEEK(purchase_date)",
+            "last_day(purchase_date)": "LAST_DAY(purchase_date)",
+            "delivered_date - purchase_date": "delivered_date - purchase_date",
+        }
+        for written, sent in cases.items():
+            executed = check_sql(f"select {written} as x from gold.obt_orders").executed
+            self.assertEqual(executed, f"SELECT {sent} AS x FROM gold.obt_orders", msg=written)
+
     def test_databricks_functions(self):
         check_sql(
             "select trunc(purchase_date, 'MM'), count_if(is_late) / count(*) "
@@ -150,6 +204,75 @@ class Refuses(unittest.TestCase):
             "vacuum gold.obt_orders",
         ):
             self.refused(sql)
+
+    def test_two_argument_datediff(self):
+        # Would be regenerated as DATEDIFF(DAY, start, end): whole 24-hour
+        # periods between timestamps, not calendar days.
+        self.refused("select avg(datediff(delivered_to_customer_at, purchased_at)) from gold.obt_orders")
+        self.refused("select date_diff(delivered_date, purchase_date) from gold.obt_orders")
+        self.refused("select DATEDIFF ( coalesce(delivered_date, purchase_date), purchase_date ) from gold.obt_orders")
+        with self.assertRaises(SqlRejected) as caught:
+            check_sql("select datediff(delivered_date, purchase_date) from gold.obt_orders")
+        self.assertIn("days_to_deliver", str(caught.exception))
+        # three arguments, and nested calls with commas of their own, are fine
+        check_sql("select datediff(DAY, coalesce(purchase_date, delivered_date), delivered_date) from gold.obt_orders")
+
+    def test_doubled_apostrophe_and_adjacent_strings(self):
+        # Would be regenerated as CONCAT('sant', 'ana'): the apostrophe is lost.
+        self.refused("select count(*) from gold.obt_orders where customer_city = 'sant''ana'")
+        self.refused("select 'a' 'b' from gold.dim_date")
+        with self.assertRaises(SqlRejected) as caught:
+            check_sql("select count(*) from gold.obt_orders where customer_city = 'sant''ana'")
+        self.assertIn("backslash", str(caught.exception))
+
+    def test_bare_names_that_are_functions(self):
+        # Parsed as columns, run by Databricks as functions.
+        self.refused("select user as u from gold.obt_orders limit 1")
+        self.refused("select USER from gold.obt_orders")
+        self.refused("select `user` from gold.obt_orders")
+        self.refused("select session_user from gold.obt_orders")
+        self.refused("select current_catalog, current_schema from gold.obt_orders")
+        self.refused("select count(*) from gold.obt_orders where order_status = user")
+        # a real column of that name on a table alias would be allowed
+        check_sql("select o.order_status as user_status from gold.obt_orders as o")
+
+    def test_unknown_functions(self):
+        # A user-defined function without a schema cannot be told from a
+        # built-in sqlglot does not know, so both are refused.
+        self.refused("select my_udf(order_id) from gold.obt_orders")
+        self.refused("select some_new_builtin(order_id) from gold.obt_orders")
+        self.refused("select transform(order_id) using 'cat' from gold.obt_orders")
+
+    def test_lateral_with_anything_else(self):
+        self.refused("select 1 from gold.obt_orders lateral view my_udtf(order_id) t as c")
+        self.refused("select 1 from gold.obt_orders join lateral range(10)")
+
+    def test_stream(self):
+        self.refused("select * from stream(gold.obt_orders)")
+        self.refused("select * from stream gold.obt_orders")
+
+    def test_workspace_and_session_information(self):
+        for expression in ("current_metastore()", "current_version()", "version()", "current_catalog()",
+                           "current_schema()", "current_database()", "input_file_name()",
+                           "input_file_block_start()", "current_recipient('x')",
+                           "is_member('admins')", "is_account_group_member('admins')",
+                           "current_oauth_custom_identity_claim('x')"):
+            self.refused(f"select {expression} from gold.obt_orders limit 1")
+
+    def test_metadata_column(self):
+        self.refused("select o._metadata.file_path from gold.obt_orders as o limit 1")
+        self.refused("select _metadata from gold.obt_orders limit 1")
+        self.refused("select _METADATA.file_name from gold.obt_orders limit 1")
+
+    def test_time_travel(self):
+        self.refused("select * from gold.obt_orders version as of 1")
+        self.refused("select * from gold.obt_orders timestamp as of '2026-01-01'")
+        self.refused("select * from gold.obt_orders for system_time as of '2026-01-01'")
+        self.refused("select * from gold.obt_orders@v1")
+
+    def test_parameters(self):
+        self.refused("select * from gold.obt_orders where order_id = :id")
+        self.refused("select * from gold.obt_orders where order_id = ?")
 
     def test_locking_read(self):
         self.refused("select * from gold.obt_orders for update")

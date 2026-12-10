@@ -9,19 +9,24 @@ The order of events for every statement:
    schema are the project's catalog and `gold`, with a server-side statement
    timeout.
 3. At most `max_rows` rows are fetched; one more is asked for only to know
-   whether the result was cut.
+   whether the result was cut. A single value longer than MAX_CELL_CHARS is
+   cut too, so one cell cannot carry a whole table out.
 
 Connection settings come from the same environment variables dbt uses. If
 DATABRICKS_AGENT_TOKEN is set it is used in place of DATABRICKS_TOKEN: that
 is the hook for giving the agent a token that can only read (docs/AGENT.md).
-No value is ever printed, and error text is masked before it is returned,
-because whatever this module returns is sent to the model provider.
+No value is ever printed, and ERROR TEXT is masked before it is returned,
+because whatever this module returns is sent to the model provider. RESULT
+ROWS ARE NOT MASKED: they are the data the question asked for. Keeping
+workspace details out of them is the guard's job (it refuses the functions
+and columns that return them), not this module's.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import decimal
+import json
 import os
 import re
 import time
@@ -32,11 +37,16 @@ from agent.sql_guard import ALLOWED_SCHEMA, CheckedSql, check_sql
 
 DEFAULT_MAX_ROWS = 200
 DEFAULT_TIMEOUT_SECONDS = 60
+MAX_CELL_CHARS = 500
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class WarehouseError(Exception):
     """The warehouse refused or failed the statement. The text is masked."""
+
+    def __init__(self, message: str, sql_executed: str | None = None) -> None:
+        super().__init__(message)
+        self.sql_executed = sql_executed   # the statement that was sent
 
 
 class ConfigurationError(Exception):
@@ -52,6 +62,7 @@ class QueryResult:
     rows: list[list[Any]] = field(default_factory=list)   # JSON-safe values
     row_count: int = 0          # rows returned here (at most max_rows)
     truncated: bool = False     # True: the query had more rows than max_rows
+    cells_cut: bool = False     # True: at least one value was longer than MAX_CELL_CHARS
     seconds: float = 0.0
 
 
@@ -78,6 +89,25 @@ def json_safe(value: Any) -> Any:
     return str(value)
 
 
+def cap_cell(value: Any) -> tuple[Any, bool]:
+    """A JSON-safe value, cut if it is longer than MAX_CELL_CHARS. -> (value, was_cut)
+
+    The row limit counts rows, not size: `to_json(collect_list(struct(*)))`
+    returns a whole table in one cell of one row.
+    """
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, (list, dict)):
+        text = json.dumps(value, ensure_ascii=False)
+        if len(text) <= MAX_CELL_CHARS:
+            return value, False
+    else:
+        return value, False
+    if len(text) <= MAX_CELL_CHARS:
+        return value, False
+    return f"{text[:MAX_CELL_CHARS]}... [cut: the value has {len(text)} characters]", True
+
+
 def _require_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
@@ -95,7 +125,11 @@ class GoldWarehouse:
                  timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS) -> None:
         self.max_rows = int(max_rows)
         self.timeout_seconds = int(timeout_seconds)
-        self._host = _require_env("DATABRICKS_HOST")
+        self._host_as_given = _require_env("DATABRICKS_HOST")
+        # The variable is documented as a bare hostname. If it was pasted
+        # with https:// or a trailing slash, connect to, and mask, the name.
+        self._host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", self._host_as_given,
+                            flags=re.IGNORECASE).strip("/").split("/")[0]
         self._http_path = _require_env("DATABRICKS_HTTP_PATH")
         self._token = os.environ.get("DATABRICKS_AGENT_TOKEN", "").strip() or _require_env(
             "DATABRICKS_TOKEN"
@@ -111,8 +145,8 @@ class GoldWarehouse:
 
     def mask(self, text: str) -> str:
         """Remove what identifies the workspace or a person from error text."""
-        for secret in (self._token, self._host, self._http_path,
-                       self._http_path.rsplit("/", 1)[-1], self._host.split(".")[0]):
+        for secret in (self._token, self._host_as_given, self._host, self._http_path,
+                       self._http_path.rstrip("/").rsplit("/", 1)[-1], self._host.split(".")[0]):
             if secret:
                 text = text.replace(secret, "<hidden>")
         text = re.sub(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", "<e-mail>", text)
@@ -153,6 +187,14 @@ class GoldWarehouse:
         rows = [[json_safe(value) for value in row] for row in fetched[: self.max_rows]]
         return columns, rows, truncated
 
+    def _reset_connection(self) -> None:
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:   # it is being thrown away because it is broken
+                pass
+
     def run(self, sql: str) -> QueryResult:
         """Check and run one query. Raises SqlRejected or WarehouseError."""
         checked: CheckedSql = check_sql(sql, catalog=self.catalog)
@@ -160,7 +202,19 @@ class GoldWarehouse:
         try:
             columns, rows, truncated = self._execute(checked.executed)
         except Exception as error:  # the driver raises many types
-            raise WarehouseError(self.safe_error(error)) from None
+            # ServerOperationError is the warehouse saying no to this
+            # statement (a bad column, a timeout): the session is fine.
+            # Anything else may be a dropped session or a network failure,
+            # so the connection is discarded and the next call opens a new
+            # one. The statement is not retried here; the caller decides.
+            if type(error).__name__ != "ServerOperationError":
+                self._reset_connection()
+            raise WarehouseError(self.safe_error(error), sql_executed=checked.executed) from None
+        cells_cut = False
+        for row in rows:
+            for position, value in enumerate(row):
+                row[position], was_cut = cap_cell(value)
+                cells_cut = cells_cut or was_cut
         return QueryResult(
             sql_submitted=checked.submitted,
             sql_executed=checked.executed,
@@ -169,12 +223,9 @@ class GoldWarehouse:
             rows=rows,
             row_count=len(rows),
             truncated=truncated,
+            cells_cut=cells_cut,
             seconds=round(time.perf_counter() - started, 3),
         )
 
     def close(self) -> None:
-        if self._connection is not None:
-            try:
-                self._connection.close()
-            finally:
-                self._connection = None
+        self._reset_connection()

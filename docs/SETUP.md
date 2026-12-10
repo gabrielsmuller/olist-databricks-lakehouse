@@ -421,6 +421,8 @@ question is a few requests to a paid API.
       this was written.
 - [ ] In `.env`, fill in `OPENAI_API_KEY=` (the name is already in `.env.example`).
       Never put the key anywhere else.
+- [ ] If your virtual environment was created before the agent existed, install the
+      packages again: `pip install -r requirements.txt` adds `openai`.
 - [ ] Load the variables (`. .\scripts\load-env.ps1`), make sure dbt has written its
       manifest once (`dbt parse`), and ask something:
 
