@@ -1,0 +1,584 @@
+# The metrics catalog: what each business figure means, and how to compute it
+# from the gold schema.
+#
+# WHO READS IT
+#   * the agent in agent/ (docs/AGENT.md), through its search_docs tool or
+#     pasted whole into its instructions;
+#   * agent/tests/test_catalog.py, which checks every table and column named
+#     here against the dbt manifest, so a renamed column fails CI instead of
+#     producing a wrong answer;
+#   * people. The dashboard's definitions (docs/DASHBOARD.md, "Metric
+#     definitions") are the origin of the ones here: where the dashboard
+#     defines a figure, this file uses the same rows and the same sum.
+#
+# HOW A METRIC IS WRITTEN
+#   from         the table it reads, with a fixed alias: `gold.obt_orders as o`
+#                (one row per order) or `gold.fct_order_items as f` (one row
+#                per item).
+#   expression   the aggregate.
+#   filter       which rows count. This is where "is a canceled order a sale?"
+#                is decided.
+#   breakdowns   the dimensions (below) this metric may be grouped by. A
+#                dimension not listed is not valid for the metric.
+#   columns      every column the expression and filter use, per table. The
+#                test compares this list with what the SQL really mentions.
+#
+# The query for a metric is
+#     select <expression> from <from> where <filter>
+# and for a metric by a dimension
+#     select <dimension expression>, <expression>
+#     from <from> <dimension join> where <filter> group by 1
+#
+# NO FIGURES HERE. Gold grows every Monday until the last staged month has
+# landed, so a number typed into this file would be wrong a week later.
+
+version: 1
+
+conventions:
+  - >
+    Time: every metric is placed in time by the order's purchase date
+    (purchase_date, purchase_month). A late delivery in March of an order
+    bought in February belongs to February.
+  - >
+    Money is in Brazilian reais (BRL). "Revenue" is item prices plus freight
+    of orders that count as sales. It is booked value: it includes orders
+    still on their way. The data has no discounts, returns, refunds, costs or
+    margins.
+  - >
+    Order-level figures come from gold.obt_orders (one row per order), so an
+    order is never counted twice. Product and seller cuts need the item-level
+    fact, gold.fct_order_items. Never join obt_orders to the fact and sum an
+    order-level column: it repeats the order once per item.
+  - >
+    Gold filters nothing: canceled, unavailable and undelivered orders are all
+    there. The filter of each metric decides which rows count.
+  - >
+    Ratios are returned as fractions (0.07 means 7%). Recompute a ratio from
+    its parts for the rows in question; do not average monthly or per-state
+    ratios.
+  - >
+    Thin months: the source has only a handful of orders in 2016-09, 2016-10,
+    2016-12, 2018-09 and 2018-10, and none in 2016-11. A "best" or "worst"
+    month by a ratio can be one of those; say how many orders it rests on.
+
+order_sets:
+  sales_orders:
+    description: >
+      Orders that count as a sale: not canceled, not unavailable, and with at
+      least one item. Orders still on their way (shipped, invoiced,
+      processing, approved) are sales.
+    table: gold.obt_orders
+    filter: "o.order_status not in ('canceled', 'unavailable') and o.has_items"
+  sales_items:
+    description: >
+      The items of the sales orders, in the fact. Every fact row has an item,
+      so only the status rule is needed. Sums to the same revenue as
+      sales_orders.
+    table: gold.fct_order_items
+    filter: "f.order_status not in ('canceled', 'unavailable')"
+  measured_deliveries:
+    description: >
+      Orders whose delivery can be measured: status delivered and a delivery
+      date present. Only these can be called late or on time.
+    table: gold.obt_orders
+    filter: "o.has_delivery_measures"
+  reviewed_orders:
+    description: >
+      Orders with a review, whatever their status. Canceled and undelivered
+      orders are included: their customers gave a score too.
+    table: gold.obt_orders
+    filter: "o.has_review"
+
+metrics:
+
+  - id: revenue
+    name: Revenue
+    synonyms: [sales, sales value, turnover, gross merchandise value, GMV, booked revenue]
+    definition: >
+      Sum of total_order_value (item prices plus freight) of the sales orders,
+      in BRL.
+    unit: BRL
+    grain: order
+    order_set: sales_orders
+    from: gold.obt_orders as o
+    expression: sum(o.total_order_value)
+    filter: "o.order_status not in ('canceled', 'unavailable') and o.has_items"
+    columns:
+      gold.obt_orders: [total_order_value, order_status, has_items]
+    breakdowns: [month, year, customer_state, order_status]
+    dashboard: Sales page, tile "Revenue"
+    caveats:
+      - Booked, not delivered, revenue. Orders in transit are included.
+      - Canceled and unavailable orders are excluded even when they have items.
+      - >
+        Not the same as total_payment_value, which is what customers paid and
+        differs through vouchers and instalment interest.
+      - For product category or seller state use item_revenue.
+
+  - id: orders
+    name: Orders
+    synonyms: [number of orders, order count, sales orders]
+    definition: Count of sales orders.
+    unit: orders
+    grain: order
+    order_set: sales_orders
+    from: gold.obt_orders as o
+    expression: count(*)
+    filter: "o.order_status not in ('canceled', 'unavailable') and o.has_items"
+    columns:
+      gold.obt_orders: [order_status, has_items]
+    breakdowns: [month, year, customer_state, order_status]
+    dashboard: Sales page, tile "Orders"
+    caveats:
+      - >
+        This is orders that count as sales. "All orders placed", canceled
+        ones included, is count(*) of gold.obt_orders with no filter; say
+        which one you report.
+
+  - id: average_order_value
+    name: Average order value
+    synonyms: [AOV, average ticket, average basket, average sale]
+    definition: Revenue divided by orders, over the sales orders, in BRL.
+    unit: BRL per order
+    grain: order
+    order_set: sales_orders
+    from: gold.obt_orders as o
+    expression: try_divide(sum(o.total_order_value), count(*))
+    filter: "o.order_status not in ('canceled', 'unavailable') and o.has_items"
+    columns:
+      gold.obt_orders: [total_order_value, order_status, has_items]
+    breakdowns: [month, year, customer_state, order_status]
+    dashboard: Sales page, tile "Average order value"
+    caveats:
+      - Orders without items are excluded, so the ratio is exactly revenue / orders.
+      - >
+        try_divide returns NULL, not an error, when no order matches (an
+        added filter that selects nothing). Report that as "no orders", not
+        as zero.
+
+  - id: freight_value
+    name: Freight value
+    synonyms: [freight, shipping revenue, shipping charges]
+    definition: >
+      Sum of total_freight_value of the sales orders: the freight part of
+      revenue, in BRL.
+    unit: BRL
+    grain: order
+    order_set: sales_orders
+    from: gold.obt_orders as o
+    expression: sum(o.total_freight_value)
+    filter: "o.order_status not in ('canceled', 'unavailable') and o.has_items"
+    columns:
+      gold.obt_orders: [total_freight_value, order_status, has_items]
+    breakdowns: [month, year, customer_state, order_status]
+    dashboard: Not on the dashboard
+    caveats:
+      - Freight charged to the customer, not what delivery cost.
+
+  - id: item_revenue
+    name: Revenue at item grain
+    synonyms: [revenue by category, revenue by seller state, sales by product category]
+    definition: >
+      Sum of item_total_value (price plus freight of the item) over the items
+      of sales orders, in BRL. Over all items it equals revenue to the cent;
+      it exists so revenue can be split by product category and seller state,
+      which an order does not have.
+    unit: BRL
+    grain: item
+    order_set: sales_items
+    from: gold.fct_order_items as f
+    expression: sum(f.item_total_value)
+    filter: "f.order_status not in ('canceled', 'unavailable')"
+    columns:
+      gold.fct_order_items: [item_total_value, order_status]
+    breakdowns: [month, year, product_category, seller_state, customer_state]
+    dashboard: Sales page, chart "Revenue by product category"
+    caveats:
+      - >
+        Category and seller state are those in force on the day of the sale
+        (type 2 dimensions joined on product_key / seller_key).
+
+  - id: items_sold
+    name: Items sold
+    synonyms: [units sold, number of items]
+    definition: Count of items of sales orders. Each fact row is one unit.
+    unit: items
+    grain: item
+    order_set: sales_items
+    from: gold.fct_order_items as f
+    expression: count(*)
+    filter: "f.order_status not in ('canceled', 'unavailable')"
+    columns:
+      gold.fct_order_items: [order_status]
+    breakdowns: [month, year, product_category, seller_state, customer_state]
+    dashboard: Not on the dashboard
+
+  - id: orders_with_items_in_group
+    name: Orders containing an item of the group
+    synonyms: [orders by category, orders by seller state]
+    definition: >
+      Count of distinct sales orders that contain at least one item of the
+      group (a product category, a seller state).
+    unit: orders
+    grain: item
+    order_set: sales_items
+    from: gold.fct_order_items as f
+    expression: count(distinct f.order_id)
+    filter: "f.order_status not in ('canceled', 'unavailable')"
+    columns:
+      gold.fct_order_items: [order_id, order_status]
+    breakdowns: [month, year, product_category, seller_state, customer_state]
+    dashboard: Not on the dashboard
+    caveats:
+      - >
+        Not additive across categories or seller states: an order with items
+        of two categories is counted in both, so the groups add up to more
+        than the number of orders.
+
+  - id: delivered_orders
+    name: Delivered orders
+    synonyms: [measured deliveries, deliveries]
+    definition: Count of orders with status delivered and a delivery date.
+    unit: orders
+    grain: order
+    order_set: measured_deliveries
+    from: gold.obt_orders as o
+    expression: count(*)
+    filter: "o.has_delivery_measures"
+    columns:
+      gold.obt_orders: [has_delivery_measures]
+    breakdowns: [month, year, customer_state, delivery_outcome]
+    dashboard: Delivery delays page, tile "Delivered orders"
+    caveats:
+      - >
+        A few orders have status delivered and no delivery date; they are
+        not counted here because nothing can be measured on them.
+
+  - id: late_orders
+    name: Late orders
+    synonyms: [late deliveries, delayed orders]
+    definition: >
+      Count of delivered orders that arrived on a day after the estimated
+      delivery date.
+    unit: orders
+    grain: order
+    order_set: measured_deliveries
+    from: gold.obt_orders as o
+    expression: count_if(o.is_late)
+    filter: "o.has_delivery_measures"
+    columns:
+      gold.obt_orders: [is_late, has_delivery_measures]
+    breakdowns: [month, year, customer_state]
+    dashboard: Delivery delays page, part of "Late rate"
+
+  - id: late_delivery_rate
+    name: Late-delivery rate
+    synonyms: [late rate, share of late orders, delay rate, on-time rate]
+    definition: >
+      Late orders divided by delivered orders. A fraction: multiply by 100
+      for a percentage. The on-time rate is 1 minus this.
+    unit: fraction of delivered orders
+    grain: order
+    order_set: measured_deliveries
+    from: gold.obt_orders as o
+    expression: try_divide(count_if(o.is_late), count(*))
+    filter: "o.has_delivery_measures"
+    columns:
+      gold.obt_orders: [is_late, has_delivery_measures]
+    breakdowns: [month, year, customer_state, seller_state_of_order, product_category_of_order]
+    dashboard: Delivery delays page, tile "Late rate"
+    caveats:
+      - Delivered orders only. Canceled orders and orders in transit cannot be late.
+      - >
+        "Late" compares dates, not times: delivered on the estimated day is
+        on time, and "on time" includes early.
+      - >
+        Understated for the newest months: orders still in transit are left
+        out, and those are the likeliest to be late.
+      - >
+        try_divide returns NULL, not an error, when no delivered order
+        matches. Report that as "no delivered orders", not as zero.
+
+  - id: average_days_to_deliver
+    name: Average days to deliver
+    synonyms: [delivery time, delivery days, lead time, shipping time]
+    definition: >
+      Average calendar days from purchase to arrival, over delivered orders.
+    unit: days
+    grain: order
+    order_set: measured_deliveries
+    from: gold.obt_orders as o
+    expression: avg(o.days_to_deliver)
+    filter: "o.has_delivery_measures"
+    columns:
+      gold.obt_orders: [days_to_deliver, has_delivery_measures]
+    breakdowns: [month, year, customer_state, delivery_outcome, seller_state_of_order, product_category_of_order]
+    dashboard: Delivery delays page, tile "Days to deliver"
+
+  - id: average_days_promised
+    name: Average days promised
+    synonyms: [estimated delivery days, promised delivery time]
+    definition: >
+      Average calendar days from purchase to the estimated delivery date,
+      over delivered orders.
+    unit: days
+    grain: order
+    order_set: measured_deliveries
+    from: gold.obt_orders as o
+    expression: avg(o.estimated_days_to_deliver)
+    filter: "o.has_delivery_measures"
+    columns:
+      gold.obt_orders: [estimated_days_to_deliver, has_delivery_measures]
+    breakdowns: [month, year, customer_state, delivery_outcome, seller_state_of_order, product_category_of_order]
+    dashboard: Delivery delays page, tile "Days promised"
+
+  - id: average_delivery_delay_days
+    name: Average delivery delay
+    synonyms: [days late, delay days, days early]
+    definition: >
+      Average of arrival date minus estimated date, in days, over delivered
+      orders. Positive is late, zero on the day, negative early.
+    unit: days
+    grain: order
+    order_set: measured_deliveries
+    from: gold.obt_orders as o
+    expression: avg(o.delivery_delay_days)
+    filter: "o.has_delivery_measures"
+    columns:
+      gold.obt_orders: [delivery_delay_days, has_delivery_measures]
+    breakdowns: [month, year, customer_state, delivery_outcome, seller_state_of_order, product_category_of_order]
+    dashboard: Delivery delays page, chart "Distribution of days late" (per order, not averaged)
+    caveats:
+      - >
+        Usually negative: the estimate is generous, so most orders arrive
+        early. For "how late are late orders" group by delivery_outcome.
+
+  - id: reviewed_orders
+    name: Reviewed orders
+    synonyms: [number of reviews, review count]
+    definition: Count of orders that have a review, whatever their status.
+    unit: orders
+    grain: order
+    order_set: reviewed_orders
+    from: gold.obt_orders as o
+    expression: count(*)
+    filter: "o.has_review"
+    columns:
+      gold.obt_orders: [has_review]
+    breakdowns: [month, year, customer_state, order_status, delivery_outcome, review_score]
+    dashboard: Review scores page, tile "Reviewed orders"
+    caveats:
+      - >
+        An order with several reviews counts once; gold keeps the review
+        answered last.
+
+  - id: average_review_score
+    name: Average review score
+    synonyms: [review score, average score, rating, customer satisfaction]
+    definition: >
+      Average review_score (1 worst to 5 best) over orders with a review,
+      whatever their status.
+    unit: score, 1 to 5
+    grain: order
+    order_set: reviewed_orders
+    from: gold.obt_orders as o
+    expression: avg(o.review_score)
+    filter: "o.has_review"
+    columns:
+      gold.obt_orders: [review_score, has_review]
+    breakdowns: [month, year, customer_state, order_status, delivery_outcome, seller_state_of_order, product_category_of_order]
+    dashboard: >
+      Review scores page, tile "Average score"; grouped by delivery_outcome
+      it gives the tiles "Average score, on time" and "Average score, late"
+    caveats:
+      - >
+        Includes reviews of orders that were canceled or never arrived. For
+        late against on time, group by delivery_outcome: the groups
+        'Delivered late' and 'Delivered on time' are the dashboard's two
+        tiles, and 'Not delivered' is everything else.
+      - Dated by the order's purchase date, not by the day the review was written.
+      - A score belongs to the order, not to a product or a seller.
+
+dimensions:
+
+  - id: month
+    name: Purchase month
+    definition: First day of the month the order was placed in.
+    order:
+      expression: o.purchase_month
+      columns:
+        gold.obt_orders: [purchase_month]
+    item:
+      expression: trunc(f.purchase_date, 'MM')
+      columns:
+        gold.fct_order_items: [purchase_date]
+
+  - id: year
+    name: Purchase year
+    definition: Calendar year the order was placed in.
+    order:
+      expression: year(o.purchase_date)
+      columns:
+        gold.obt_orders: [purchase_date]
+    item:
+      expression: year(f.purchase_date)
+      columns:
+        gold.fct_order_items: [purchase_date]
+
+  - id: customer_state
+    name: Customer state
+    definition: >
+      Brazilian state the order was shipped to (two letters), corrected from
+      the zip prefix. The destination of that order, not the customer's
+      latest address.
+    order:
+      expression: o.customer_state
+      columns:
+        gold.obt_orders: [customer_state]
+    item:
+      expression: o.customer_state
+      join: inner join gold.obt_orders as o on f.order_id = o.order_id
+      columns:
+        gold.fct_order_items: [order_id]
+        gold.obt_orders: [order_id, customer_state]
+    caveats:
+      - >
+        From the fact, join obt_orders on order_id (unique there, so no row is
+        multiplied). dim_customer.customer_state is the person's latest state
+        and is the wrong column for "sales by destination".
+      - Small states have few orders, so their ratios are noisy.
+
+  - id: order_status
+    name: Order status
+    definition: >
+      Where the order is in its life cycle: created, approved, invoiced,
+      processing, shipped, delivered, unavailable or canceled.
+    order:
+      expression: o.order_status
+      columns:
+        gold.obt_orders: [order_status]
+
+  - id: delivery_outcome
+    name: Delivery outcome
+    definition: >
+      'Delivered late', 'Delivered on time' (which includes early) or 'Not
+      delivered' (no measured delivery: canceled, unavailable, in transit, or
+      delivered without a date).
+    order:
+      expression: >-
+        case when o.is_late then 'Delivered late'
+        when o.has_delivery_measures then 'Delivered on time'
+        else 'Not delivered' end
+      columns:
+        gold.obt_orders: [is_late, has_delivery_measures]
+
+  - id: review_score
+    name: Review score
+    definition: The score itself, 1 to 5, for a distribution of reviews.
+    order:
+      expression: o.review_score
+      columns:
+        gold.obt_orders: [review_score]
+
+  - id: product_category
+    name: Product category
+    definition: >
+      English product category of the item, as it was on the day of the sale.
+      Item grain only: an order can hold several categories.
+    item:
+      expression: p.product_category
+      join: inner join gold.dim_product as p on f.product_key = p.product_key
+      columns:
+        gold.fct_order_items: [product_key]
+        gold.dim_product: [product_key, product_category]
+    caveats:
+      - >
+        Join on product_key, never on product_id with is_current: the
+        dimension is type 2 and product_key names the version in force when
+        the item was sold.
+
+  - id: seller_state
+    name: Seller state
+    definition: >
+      Brazilian state of the item's seller, as it was on the day of the sale.
+      Item grain only: an order can have several sellers.
+    item:
+      expression: s.seller_state
+      join: inner join gold.dim_seller as s on f.seller_key = s.seller_key
+      columns:
+        gold.fct_order_items: [seller_key]
+        gold.dim_seller: [seller_key, seller_state]
+    caveats:
+      - Join on seller_key, never on seller_id with is_current (type 2 dimension).
+
+  - id: seller_state_of_order
+    name: Seller state, for order-level ratios
+    definition: >
+      Seller state attached to an order, for ratios and averages that live at
+      order grain (late rate, delivery days, review score). The join first
+      reduces the fact to one row per order and seller state, so an order is
+      counted once per state.
+    order:
+      expression: b.seller_state
+      join: >-
+        inner join (
+        select distinct f.order_id, s.seller_state
+        from gold.fct_order_items as f
+        inner join gold.dim_seller as s on f.seller_key = s.seller_key
+        ) as b on o.order_id = b.order_id
+      columns:
+        gold.obt_orders: [order_id]
+        gold.fct_order_items: [order_id, seller_key]
+        gold.dim_seller: [seller_key, seller_state]
+    caveats:
+      - >
+        An order with sellers in two states is counted in both, so the groups
+        do not add up to the total. Valid for ratios and averages only; for
+        revenue by seller state use item_revenue.
+      - >
+        The delay or the score belongs to the whole order; with several
+        sellers it cannot be pinned on one of them.
+      - >
+        Orders with no item rows have no seller, so they are in no group.
+        For average_review_score this leaves out the reviewed orders without
+        items (mostly unavailable or canceled ones): the groups cover fewer
+        orders than the ungrouped metric.
+
+  - id: product_category_of_order
+    name: Product category, for order-level ratios
+    definition: >
+      Product category attached to an order, for ratios and averages that
+      live at order grain. The join first reduces the fact to one row per
+      order and category.
+    order:
+      expression: b.product_category
+      join: >-
+        inner join (
+        select distinct f.order_id, p.product_category
+        from gold.fct_order_items as f
+        inner join gold.dim_product as p on f.product_key = p.product_key
+        ) as b on o.order_id = b.order_id
+      columns:
+        gold.obt_orders: [order_id]
+        gold.fct_order_items: [order_id, product_key]
+        gold.dim_product: [product_key, product_category]
+    caveats:
+      - >
+        An order with items of two categories is counted in both. Valid for
+        ratios and averages only; for revenue by category use item_revenue.
+      - >
+        Orders with no item rows have no category, so they are in no group.
+        For average_review_score this leaves out the reviewed orders without
+        items: the groups cover fewer orders than the ungrouped metric.
+
+not_available:
+  - Profit, margin, cost of goods, cost of freight: the data has prices and freight charged, no costs.
+  - Discounts, coupons as price reductions, returns, refunds, chargebacks.
+  - Product names, brands or descriptions: products have a category and physical measures only.
+  - The text of reviews: gold keeps the score and whether a comment exists.
+  - Customer age, gender, income or any personal attribute; customers are anonymous ids with a location.
+  - Marketing channel, traffic source, campaigns, website visits, conversion rate.
+  - Stock, inventory, supplier or warehouse data.
+  - Carrier or delivery company, and the reason for a delay.
+  - Anything after the source extract ends (the last orders are from 2018), forecasts included.
+  - Other companies, markets or currencies. Values are in BRL only.

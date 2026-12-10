@@ -7,8 +7,10 @@ A small but complete data platform on **Databricks Free Edition**, modelled with
 tables, dbt turns them into a tested star schema with type 2 history and an
 incrementally loaded fact, a scheduled Databricks job lands the next month and
 rebuilds everything every week, GitHub Actions checks each pull request, and a
-dashboard defined as code reads the result. Everything runs on the free tier, with no
-cloud account and no bill. The documentation says where each figure was measured,
+dashboard defined as code reads the result. A small agent answers questions in plain
+language from the same tables, by writing SQL that a check in its own code limits to
+reading gold.
+Everything but that agent runs on the free tier, with no cloud account and no bill. The documentation says where each figure was measured,
 and lists what was *not* verified next to what was.
 
 ## Architecture
@@ -44,6 +46,12 @@ flowchart TD
         dash["AI/BI dashboard<br/>sales, delivery, reviews"]
     end
 
+    subgraph ai["Agent (optional, on the PC)"]
+        catalog["metrics catalog<br/>metrics/catalog.yml"]
+        agent["agent/<br/>search_docs, run_sql:<br/>one SELECT, gold only"]
+        llm["OpenAI API"]
+    end
+
     subgraph gh["GitHub"]
         repo["this repository"]
         ci["Actions on each pull request<br/>parse, lint, unit tests,<br/>dbt build into ci_prN_* schemas<br/>(N = pull request number)"]
@@ -60,6 +68,10 @@ flowchart TD
     staging --> snaps
     build -. runs .-> dbt
     marts --> dash
+    marts -- "read-only SQL" --> agent
+    catalog --> agent
+    dbt -. "manifest: descriptions" .-> agent
+    agent <--> llm
     repo -. "job checks out main" .-> job
     repo --> ci
     ci -. "builds and drops its own schemas" .-> dbt
@@ -75,6 +87,7 @@ flowchart TD
 | **Gold** | `gold` | A star schema (`fct_order_items` at order-item grain, four dimensions, two of them type 2) and `obt_orders`, one wide row per order for dashboards. Contracts fix the column types | [GOLD.md](docs/GOLD.md) |
 | **Snapshots** | `snapshots` | dbt's own type 2 tables for sellers and products, kept beside the bronze-derived history and tested against it | [GOLD.md](docs/GOLD.md#dbt-snapshots-and-why-the-dimensions-are-not-built-on-them) |
 | **Output** | (workspace) | A three-page AI/BI dashboard on gold, committed as JSON and SQL | [DASHBOARD.md](docs/DASHBOARD.md) |
+| **Agent** | (reads `gold`) | A metrics catalog and a Python agent that answers questions with SQL on gold | [AGENT.md](docs/AGENT.md) |
 
 `prod` holds, on 8 December 2026, purchases through 2018-07:
 
@@ -188,6 +201,36 @@ definitions, including how canceled and undelivered orders are treated in each.
 The dashboard is deployed as a draft and has not been published; screenshots are not
 in the repository yet ([why, and how to add them](docs/DASHBOARD.md#screenshots-for-the-readme)).
 
+## The agent
+
+```powershell
+python -m agent "Which month had the highest revenue?"
+```
+
+A language model (through the OpenAI API) is given two tools and a set of rules. The
+tools: **`search_docs`**, which looks up the [metrics catalog](metrics/catalog.yml)
+and the dbt descriptions of the gold tables, and **`run_sql`**, which runs one
+`SELECT` on `gold`. The rules: every number in an answer comes from a query result,
+metrics are computed as the catalog defines them, and a question gold cannot answer
+is answered with "it cannot". The result carries the answer together with every
+statement that ran, the rows it returned, tokens, estimated cost and timings, so an
+answer can be checked by reading the SQL.
+
+The catalog holds 15 metrics and 10 dimensions, written from the dashboard's
+definitions, and a test compares every table and column it names with the dbt
+manifest and its filters with the dashboard's queries. `run_sql` parses each statement and
+refuses anything but a single `SELECT` on gold tables; **that check is a seat belt,
+not a security boundary** (the agent still connects with the owner's read-write
+token), and [AGENT.md](docs/AGENT.md#read-only-what-is-enforced-and-what-is-not)
+says what would make it one.
+
+The catalog's formulas and the SQL check were run against the real warehouse, and
+the search on the real catalog. **The
+agent itself has not yet been run against the real API**: no API key was available
+when it was built, so its loop is tested only against a stand-in for the model, and
+there is no measured accuracy or cost. An evaluation with verified answers is the
+next pull request (Phase 8b).
+
 ## Reproduce it
 
 It takes a free Databricks account, the Kaggle zip and Python 3.11.
@@ -265,6 +308,10 @@ work cannot overwrite what the dashboard reads.
 - **Authentication is a personal access token** belonging to the owner. Fine for one
   person; a team would give the pipeline an identity of its own.
 - **dbt's docs site is generated locally and not published.**
+- **The agent has never talked to the real model API.** Its tools were exercised on
+  the warehouse and its loop against a fake client; whether the API accepts its
+  requests, and how often its answers are right, is unmeasured
+  ([AGENT.md](docs/AGENT.md#what-was-run-and-what-was-not)).
 
 Each document ends with its own "what was run and what was not" for its phase.
 
@@ -272,7 +319,7 @@ Each document ends with its own "what was run and what was not" for its phase.
 
 | Document | Read it for |
 |----------|-------------|
-| [docs/PLAN.md](docs/PLAN.md) | The plan, the design decisions, the phases and what comes next (an AI agent over gold) |
+| [docs/PLAN.md](docs/PLAN.md) | The plan, the design decisions, the phases and what comes next (evaluating the agent) |
 | [docs/SETUP.md](docs/SETUP.md) | Setting up your own copy, step by step |
 | [docs/BRONZE.md](docs/BRONZE.md) | Volumes, `COPY INTO`, the monthly slices, the traps in the raw data |
 | [docs/SILVER.md](docs/SILVER.md) | Staging and intermediate models, the cleaning rules and why |
@@ -280,6 +327,7 @@ Each document ends with its own "what was run and what was not" for its phase.
 | [docs/INCREMENTAL.md](docs/INCREMENTAL.md) | The incremental fact, late-arriving data, the proof against a rebuild, unit tests |
 | [docs/AUTOMATION.md](docs/AUTOMATION.md) | The scheduled job, landing guards, CI, secrets, Free Edition's limits |
 | [docs/DASHBOARD.md](docs/DASHBOARD.md) | The dashboard as code, metric definitions, reconciliation with gold |
+| [docs/AGENT.md](docs/AGENT.md) | The metrics catalog, the agent and its two tools, what "read-only" does and does not guarantee |
 
 The older documents describe the state at the end of their phase and say so at the
 top; where a figure there differs from this page, this page and the newest document

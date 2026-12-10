@@ -1,0 +1,77 @@
+# A small catalog for the tests, in the same shape as metrics/catalog.yml.
+version: 1
+conventions:
+  - Every metric is placed in time by the purchase date.
+order_sets:
+  sales_orders:
+    description: Orders that count as a sale.
+    table: gold.obt_orders
+    filter: "o.order_status not in ('canceled', 'unavailable') and o.has_items"
+  sales_items:
+    description: Items of sales orders.
+    table: gold.fct_order_items
+    filter: "f.order_status not in ('canceled', 'unavailable')"
+  measured_deliveries:
+    description: Delivered orders with a delivery date.
+    table: gold.obt_orders
+    filter: "o.has_delivery_measures"
+metrics:
+  - id: revenue
+    name: Revenue
+    synonyms: [sales, turnover]
+    definition: Sum of total_order_value of the sales orders, in BRL.
+    unit: BRL
+    grain: order
+    order_set: sales_orders
+    from: gold.obt_orders as o
+    expression: sum(o.total_order_value)
+    filter: "o.order_status not in ('canceled', 'unavailable') and o.has_items"
+    columns:
+      gold.obt_orders: [total_order_value, order_status, has_items]
+    breakdowns: [month]
+    caveats:
+      - Booked revenue; orders in transit are included.
+  - id: late_delivery_rate
+    name: Late-delivery rate
+    synonyms: [late rate]
+    definition: Late orders divided by delivered orders.
+    unit: fraction of delivered orders
+    grain: order
+    order_set: measured_deliveries
+    from: gold.obt_orders as o
+    expression: count_if(o.is_late) / count(*)
+    filter: "o.has_delivery_measures"
+    columns:
+      gold.obt_orders: [is_late, has_delivery_measures]
+    breakdowns: [month]
+  - id: item_revenue
+    name: Revenue at item grain
+    definition: Sum of item_total_value over the items of sales orders.
+    unit: BRL
+    grain: item
+    order_set: sales_items
+    from: gold.fct_order_items as f
+    expression: sum(f.item_total_value)
+    filter: "f.order_status not in ('canceled', 'unavailable')"
+    columns:
+      gold.fct_order_items: [item_total_value, order_status]
+    breakdowns: [seller_state]
+dimensions:
+  - id: month
+    name: Purchase month
+    definition: First day of the month the order was placed in.
+    order:
+      expression: o.purchase_month
+      columns:
+        gold.obt_orders: [purchase_month]
+  - id: seller_state
+    name: Seller state
+    definition: State of the item's seller on the day of the sale.
+    item:
+      expression: s.seller_state
+      join: inner join gold.dim_seller as s on f.seller_key = s.seller_key
+      columns:
+        gold.fct_order_items: [seller_key]
+        gold.dim_seller: [seller_key, seller_state]
+not_available:
+  - Profit, margin and costs.

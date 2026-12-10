@@ -354,7 +354,7 @@ itself has not been triggered against a workspace.
 
 | Job (check name) | Needs | Does |
 |------------------|-------|------|
-| **Parse and lint** | Nothing | `dbt parse`, `sqlfluff lint`, compiles the Python scripts, runs the landing task's unit tests. Same check name as since Phase 1 |
+| **Parse and lint** | Nothing | `dbt parse`, `sqlfluff lint`, compiles the Python scripts, runs the landing task's unit tests. Since Phase 7 also validates the dashboard's files, and since Phase 8a runs the agent's unit tests and checks the metrics catalog against the manifest ([AGENT.md](AGENT.md)). Same check name as since Phase 1 |
 | **Build on warehouse** (new) | Three secrets and one variable | `dbt build --target ci` twice into `ci_pr<number>_silver`, `_gold`, `_snapshots`, then drops them |
 
 **CI for data** differs from CI for application code in one way: the tests need the

@@ -1,0 +1,59 @@
+{
+  "metadata": {"note": "Hand-written for the tests. Not a copy of target/manifest.json."},
+  "nodes": {
+    "model.olist.obt_orders": {
+      "resource_type": "model",
+      "name": "obt_orders",
+      "schema": "ci_pr99_gold",
+      "relation_name": "`some_catalog`.`ci_pr99_gold`.`obt_orders`",
+      "config": {"schema": "gold"},
+      "description": "One row per order, every order.\nGrain: order_id.",
+      "columns": {
+        "order_id": {"name": "order_id", "data_type": "string", "description": "Order key."},
+        "order_status": {"name": "order_status", "data_type": "string", "description": "Where the order is in its life cycle."},
+        "has_items": {"name": "has_items", "data_type": "boolean", "description": "False for orders with no item rows."},
+        "total_order_value": {"name": "total_order_value", "data_type": "decimal(12, 2)", "description": "Item prices plus freight: the sales figure."},
+        "is_late": {"name": "is_late", "data_type": "boolean", "description": "True when delivered after the promised date."},
+        "has_delivery_measures": {"name": "has_delivery_measures", "data_type": "boolean", "description": "True when the order is delivered and has a delivery date."},
+        "purchase_month": {"name": "purchase_month", "data_type": "date", "description": "First day of the month the order was placed in."}
+      }
+    },
+    "model.olist.fct_order_items": {
+      "resource_type": "model",
+      "name": "fct_order_items",
+      "schema": "ci_pr99_gold",
+      "config": {"schema": "gold"},
+      "description": "One row per item of an order.",
+      "columns": {
+        "order_id": {"name": "order_id", "data_type": "string", "description": "Order key."},
+        "seller_key": {"name": "seller_key", "data_type": "string", "description": "Key to dim_seller."},
+        "order_status": {"name": "order_status", "data_type": "string", "description": "Status of the order."},
+        "item_total_value": {"name": "item_total_value", "data_type": "decimal(10, 2)", "description": "Price plus freight of the item."}
+      }
+    },
+    "model.olist.dim_seller": {
+      "resource_type": "model",
+      "name": "dim_seller",
+      "schema": "ci_pr99_gold",
+      "config": {"schema": "gold"},
+      "description": "One row per version of a seller.",
+      "columns": {
+        "seller_key": {"name": "seller_key", "data_type": "string", "description": "Key of one version of a seller."},
+        "seller_state": {"name": "seller_state", "data_type": "string", "description": "State of the seller, two letters."}
+      }
+    },
+    "model.olist.stg_olist__orders": {
+      "resource_type": "model",
+      "name": "stg_olist__orders",
+      "schema": "ci_pr99_silver",
+      "config": {"schema": "silver"},
+      "description": "Staging view. Must never reach the agent.",
+      "columns": {"order_id": {"name": "order_id", "data_type": "string", "description": "Order key."}}
+    },
+    "test.olist.not_null_obt_orders_order_id": {
+      "resource_type": "test",
+      "name": "not_null_obt_orders_order_id",
+      "config": {"schema": "gold"}
+    }
+  }
+}

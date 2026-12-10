@@ -12,3 +12,12 @@ sqlfluff-templater-dbt==4.5.0
 # runs COPY INTO on the warehouse.
 databricks-sdk==0.157.0
 databricks-sql-connector==4.9.0
+
+# The agent in agent/ (docs/AGENT.md). `openai` is the only package the
+# project did not already have. sqlglot (parses the SQL the agent wants to
+# run) and PyYAML (reads the metrics catalog) are installed by dbt anyway;
+# they are pinned here, at the versions it resolved to, because agent/
+# imports them itself.
+openai==3.66.0
+sqlglot==30.35.0
+PyYAML==6.0.4

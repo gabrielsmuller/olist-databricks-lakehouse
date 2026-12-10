@@ -2,7 +2,8 @@ name: CI
 
 # Two jobs run on every pull request into main:
 #
-#   check   "Parse and lint". No warehouse, no secrets, about a minute.
+#   check   "Parse and lint". No warehouse, no secrets, no model API, about a
+#           minute.
 #           Runs for every pull request, forks included.
 #   build   "Build on warehouse". `dbt build` into schemas of the pull
 #           request's own (ci_pr<number>_silver, _gold, _snapshots), then
@@ -83,7 +84,7 @@ jobs:
       # The ingestion and deploy scripts need a real workspace, so CI cannot run them.
       # Compiling them still catches syntax errors.
       - name: Check ingestion scripts compile
-        run: python -m compileall -q ingestion scripts
+        run: python -m compileall -q ingestion scripts agent
 
       # The part of the landing task that decides what to land is plain
       # Python and has unit tests; they need no workspace.
@@ -96,6 +97,15 @@ jobs:
       # columns its dataset's SQL mentions.
       - name: Validate the dashboard definition
         run: python scripts/deploy_dashboard.py --dry-run
+
+      # The agent (docs/AGENT.md), without a warehouse and without the
+      # OpenAI API: the SQL guard, the search, the agent loop against a fake
+      # client, and the metrics catalog checked against the manifest that
+      # "Parse project" wrote above (every table and column the catalog
+      # names must exist in gold). No OPENAI_API_KEY is set in this job, on
+      # purpose: a test that tried to call the API would fail here.
+      - name: Unit-test the agent and validate the metrics catalog
+        run: python -m unittest discover -s agent/tests -t .
 
   build:
     name: Build on warehouse
