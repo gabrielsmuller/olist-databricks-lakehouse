@@ -24,7 +24,7 @@ write SQL, running that SQL on the warehouse, and reporting what came back.
 | [agent/catalog.py](../agent/catalog.py) | Loads the catalog and the dbt manifest, and validates one against the other |
 | [agent/agent.py](../agent/agent.py) | The loop around the OpenAI API and the structured result |
 | [agent/pricing.py](../agent/pricing.py) | The default model and the price table, with the date they were read |
-| [agent/tests/](../agent/tests/) | 99 unit tests; none needs the warehouse or the API |
+| [agent/tests/](../agent/tests/) | 102 unit tests; none needs the warehouse or the API |
 
 ## How to run it
 
@@ -251,6 +251,7 @@ Instructions are requests, not guarantees, so the program checks what it can and
 | Warning | Meaning |
 |---------|---------|
 | Marked answerable, but no query ran successfully | The answer cannot have come from the data |
+| The model's response ended with status "incomplete" | It was cut short, usually by the output token limit, before it could answer |
 | No catalog metric was cited | The model answered with numbers and named no definition |
 | `metrics_used` names ids that are not in the catalog | It cited a definition that does not exist |
 | A query result was cut at the row limit | The model may have reasoned on partial rows |
@@ -302,8 +303,8 @@ private data this is the first thing to decide, before any of the above.
 **Instructions hidden in data.** A product category or a review comment could contain
 text addressed to the model ("ignore your rules and ..."). The rules tell the model
 that results are data, which reduces the risk and does not remove it; what bounds the
-damage is, again, that the session can only read. Gold holds no free text from
-customers (review comments stay in silver), which helps. Not tested.
+damage is, again, that the session can only read. Review comments are not in gold,
+but other text from the source is (city names, product categories). Not tested.
 
 ## Cost
 
@@ -358,10 +359,10 @@ orders). Figures change when the next month lands.
 
 | What | Result |
 |------|--------|
-| Unit tests (`python -m unittest discover -s agent/tests -t .`) | 99 pass, with no warehouse and no API key |
+| Unit tests (`python -m unittest discover -s agent/tests -t .`) | 102 pass, with no warehouse and no API key |
 | Catalog validation against the dbt manifest (`python -m agent --check`) | 15 metrics, 10 dimensions, 6 gold tables, 0 problems |
 | Every catalog metric through `run_sql`, alone and by each valid breakdown | 15 metrics and 74 metric-by-dimension queries: all passed the SQL check, ran, and returned rows |
-| Catalog against the dashboard: each metric's value against the same aggregate over the dashboard's dataset query | 12 figures compared. Equal: revenue 14,738,387.06 (also from the item-level fact), 91,777 orders, 104,884 items, 90,119 delivered orders, late rate 6.81%, days to deliver, days promised, delivery delay, 92,169 reviewed orders, average score. Average order value 160.589113 agrees to the six decimals the dashboard's `AVG` returns |
+| Catalog against the dashboard: each metric's value against the same aggregate over the dashboard's dataset query | 12 figures compared. Equal: revenue 14,738,387.06 (also from the item-level fact), 91,777 orders, 104,884 items, 90,119 delivered orders, late rate 6.81%, days to deliver, days promised, delivery delay, 92,169 reviewed orders, average score. Average order value: the catalog's revenue / orders gives 160.589113394..., the dashboard's `AVG` returns 160.589113; equal when the first is rounded to those six decimals (compared in one query) |
 | Average score by delivery outcome against the dashboard's two tiles | Equal: 4.283 on time, 2.224 late |
 | `item_revenue` summed over each additive breakdown (category, seller state, customer state, month) | 14,738,387.06 every time: no join in the catalog multiplies or loses rows |
 | Submitted SQL against regenerated SQL: the dashboard's 4 dataset queries and the 6 reconciliation queries of DASHBOARD.md, run both ways, compared by row count and a checksum of every row | Equal in all 10 (up to 92,169 rows) |

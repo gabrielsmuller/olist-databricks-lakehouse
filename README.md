@@ -222,7 +222,8 @@ refuses anything but a single `SELECT` on gold tables; **that check is a seat be
 not a security boundary**, and [AGENT.md](docs/AGENT.md#read-only-what-is-enforced-and-what-is-not)
 says what would make it one.
 
-The catalog, the SQL check and the search were run against the real warehouse. **The
+The catalog's formulas and the SQL check were run against the real warehouse, and
+the search on the real catalog. **The
 agent itself has not yet been run against the real API**: no API key was available
 when it was built, so its loop is tested only against a stand-in for the model, and
 there is no measured accuracy or cost. An evaluation with verified answers is the

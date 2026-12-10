@@ -175,13 +175,22 @@ def check_sql(sql: str, catalog: str | None = None) -> CheckedSql:
     if len(sql) > MAX_SQL_CHARS:
         raise SqlRejected(f"The SQL is longer than {MAX_SQL_CHARS} characters.")
 
-    tree = _parse_one(sql)
-    tables = _check_tree(tree, catalog)
+    try:
+        tree = _parse_one(sql)
+        tables = _check_tree(tree, catalog)
 
-    executed = tree.sql(dialect=DIALECT, comments=False)
-    # The text that will run, read back and checked as strictly as the
-    # original. If generating changed what the statement is, stop here.
-    regenerated_tables = _check_tree(_parse_one(executed), catalog)
+        executed = tree.sql(dialect=DIALECT, comments=False)
+        # The text that will run, read back and checked as strictly as the
+        # original. If generating changed what the statement is, stop here.
+        regenerated_tables = _check_tree(_parse_one(executed), catalog)
+    except SqlRejected:
+        raise
+    except Exception as error:
+        # Fail closed. A statement the parser or the generator chokes on in
+        # some way nobody foresaw is refused, not run and not a crash.
+        raise SqlRejected(
+            f"The SQL could not be checked ({type(error).__name__}); rewrite it more simply."
+        ) from None
     if regenerated_tables != tables:
         raise SqlRejected("The SQL changed meaning when it was normalised; rewrite it more simply.")
 

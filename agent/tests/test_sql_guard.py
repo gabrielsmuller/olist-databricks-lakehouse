@@ -161,6 +161,15 @@ class Refuses(unittest.TestCase):
         self.refused("select from where")
         self.refused("select 1 from gold.dim_date where " + "1 = 1 and " * MAX_SQL_CHARS + "1 = 1")
 
+    def test_any_internal_error_is_a_refusal(self):
+        # Whatever goes wrong inside the parser or the generator, the
+        # statement is refused: never run, never a crash for the caller.
+        from unittest import mock
+        with mock.patch("agent.sql_guard.sqlglot.parse", side_effect=RecursionError("deep")):
+            self.refused("select 1 from gold.dim_date")
+        with mock.patch("sqlglot.expressions.Expression.sql", side_effect=KeyError("x")):
+            self.refused("select 1 from gold.dim_date")
+
     def test_reason_is_given(self):
         with self.assertRaises(SqlRejected) as caught:
             check_sql("select * from bronze.orders")

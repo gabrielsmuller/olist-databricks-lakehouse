@@ -212,7 +212,7 @@ class AgentResult:
     latency_seconds: float             # wall clock, whole question
     model_seconds: float               # of which waiting for the model
     sql_seconds: float                 # of which waiting for the warehouse
-    stopped: str                       # final_answer, text, max_steps, api_error
+    stopped: str                       # final_answer, text, incomplete, max_steps, api_error
     warnings: list[str] = field(default_factory=list)
     trace: list[dict] = field(default_factory=list)
 
@@ -236,7 +236,8 @@ def _get(obj: Any, name: str, default: Any = None) -> Any:
 
 def _safe_api_error(error: Exception) -> str:
     text = " ".join(str(error).split())
-    text = re.sub(r"sk-[A-Za-z0-9_\-*.]+", "<key>", text)
+    # Keys, and the organisation and project ids some error messages name.
+    text = re.sub(r"\b(sk|org|proj|user|req)[-_][A-Za-z0-9_\-*.]+", "<hidden>", text)
     return f"{type(error).__name__}: {text[:300]}"
 
 
@@ -409,8 +410,18 @@ class Agent:
             # reasoning items included, in the order it was produced.
             conversation += output
             calls = [item for item in output if _get(item, "type") == "function_call"]
+            status = _get(response, "status")
             trace.append({"step": step, "type": "model", "seconds": round(elapsed, 3),
-                          "tool_calls": [_get(call, "name") for call in calls]})
+                          "status": status, "tool_calls": [_get(call, "name") for call in calls]})
+
+            if not calls and status not in (None, "completed"):
+                # The response was cut short, usually because the output
+                # token budget ran out while the model was still reasoning.
+                reason = _get(_get(response, "incomplete_details"), "reason") or "no reason given"
+                answer = str(_get(response, "output_text", "") or "").strip()
+                stopped = "incomplete"
+                warnings.append(f"The model's response ended with status {status!r} ({reason}).")
+                break
 
             if not calls:
                 # The model answered in prose instead of calling final_answer.

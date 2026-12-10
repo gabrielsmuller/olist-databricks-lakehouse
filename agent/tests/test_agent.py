@@ -29,10 +29,13 @@ def call(name, arguments, call_id="call_1"):
                            name=name, arguments=json.dumps(arguments))
 
 
-def response(*items, input_tokens=100, output_tokens=20, cached=0, reasoning=0, text=""):
+def response(*items, input_tokens=100, output_tokens=20, cached=0, reasoning=0, text="",
+             status="completed", incomplete_reason=None):
     return SimpleNamespace(
         output=list(items),
         output_text=text,
+        status=status,
+        incomplete_details=SimpleNamespace(reason=incomplete_reason) if incomplete_reason else None,
         usage=SimpleNamespace(
             input_tokens=input_tokens, output_tokens=output_tokens,
             input_tokens_details=SimpleNamespace(cached_tokens=cached),
@@ -272,6 +275,15 @@ class WhenThingsGoWrong(unittest.TestCase):
         self.assertIsNone(result.answerable)
         self.assertTrue(result.warnings)
 
+    def test_response_cut_short_is_not_called_an_answer(self):
+        client = FakeClient(response(status="incomplete", incomplete_reason="max_output_tokens",
+                                     output_tokens=4000))
+        result = make_agent(client).ask("x")
+        self.assertEqual(result.stopped, "incomplete")
+        self.assertIsNone(result.answerable)
+        self.assertTrue(any("max_output_tokens" in warning for warning in result.warnings))
+        self.assertEqual(result.usage.output_tokens, 4000)     # still paid for, still counted
+
     def test_step_limit(self):
         client = FakeClient(
             response(call("search_docs", {"query": "revenue"}, "c1")),
@@ -301,6 +313,13 @@ class WhenThingsGoWrong(unittest.TestCase):
         self.assertEqual(result.stopped, "api_error")
         self.assertNotIn("sk-abc123", " ".join(result.warnings))
         self.assertEqual(result.usage.requests, 0)
+
+    def test_api_error_hides_organisation_and_project_ids(self):
+        client = FakeClient(RuntimeError("Rate limit reached for org-AbC123xyz in project proj_Zz9 on requests."))
+        text = " ".join(make_agent(client).ask("x").warnings)
+        self.assertNotIn("AbC123xyz", text)
+        self.assertNotIn("Zz9", text)
+        self.assertIn("Rate limit reached", text)
 
     def test_bad_arguments(self):
         bad = SimpleNamespace(type="function_call", id="fc", call_id="c1", name="run_sql", arguments="{not json")
