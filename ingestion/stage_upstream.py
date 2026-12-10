@@ -14,6 +14,12 @@ of the job then delivers one month: it copies that month's files from
 Staging loads nothing. No bronze table changes, no warehouse is started, and
 it can be repeated: a file already staged with the same size is skipped.
 
+--from must be the month right after the last one in bronze. The job lands
+whatever is staged, oldest first, and knows nothing of months that were never
+staged: with bronze through 2018-05, `--from 2018-07` would leave June out
+for good and nothing downstream would complain. So the script refuses to
+stage from a month whose predecessor is neither landed nor already staged.
+
 What is written:
 
     /Volumes/<catalog>/bronze/upstream/<table>/<table>_<YYYY-MM>.csv
@@ -45,9 +51,21 @@ from olist_common import (
     SOURCE_TABLES,
     UPSTREAM_MANIFEST,
     Lakehouse,
+    read_csv_from_zip,
     safe_error,
     to_csv_bytes,
 )
+
+
+def previous_month(all_months: list[str], from_month: str) -> str | None:
+    """The month of the data that comes right before from_month, if any.
+
+    "Right before" is in terms of the months that EXIST in the data, not of
+    the calendar: the dataset has no orders in 2016-11, so the month before
+    2016-12 is 2016-10. None when from_month is the first month.
+    """
+    earlier = [month for month in all_months if month < from_month]
+    return max(earlier) if earlier else None
 
 
 def parse_args() -> argparse.Namespace:
@@ -108,6 +126,17 @@ def main() -> int:
         # Keep what an earlier staging run recorded for other months.
         existing = lake.read_file(f"{base}/{UPSTREAM_MANIFEST}")
         manifest = json.loads(existing) if existing else {"months": {}}
+
+        # Refuse a gap: the month before --from must be in bronze's landing
+        # volume or already staged. Otherwise it would never be landed.
+        header, orders = read_csv_from_zip(args.zip, "olist_orders_dataset.csv")
+        ts_col = header.index("order_purchase_timestamp")
+        before = previous_month(sorted({row[ts_col][:7] for row in orders}), args.from_month)
+        if (before is not None and before not in manifest["months"]
+                and not lake.file_exists(f"{lake.landing_dir('orders')}/orders_{before}.csv")):
+            sys.exit(f"{before} is neither landed nor staged, so staging from "
+                     f"{args.from_month} would skip it for good. Stage from {before} or "
+                     "earlier: the month right after the last one in bronze.")
 
         uploaded = 0
         for month in sorted(months):

@@ -90,6 +90,13 @@ jobs:
       - name: Unit-test the landing decision
         run: python -m unittest discover -s ingestion -p "test_*.py"
 
+      # The dashboard's files, checked without a workspace: one .sql file
+      # per dataset and equal to the copy inside the JSON, queries that read
+      # gold only, and every widget drawing fields its query returns and
+      # columns its dataset's SQL mentions.
+      - name: Validate the dashboard definition
+        run: python scripts/deploy_dashboard.py --dry-run
+
   build:
     name: Build on warehouse
     runs-on: ubuntu-latest

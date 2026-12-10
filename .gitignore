@@ -25,3 +25,7 @@ data/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local note of the dashboard definition last deployed from this machine
+# (scripts/deploy_dashboard.py uses it to notice edits made in the UI).
+dashboards/.last_deployed

@@ -92,20 +92,58 @@ review session with fresh context. Phases run one at a time because they share f
 | 5a | History | Type 2 `dim_seller` and `dim_product` derived from bronze, effective dates in a seed, the fact's point-in-time join, dbt snapshots side by side | SCD2, validity ranges, effective vs load time, seeds, snapshots |
 | 5b | The gaps | Incremental fact proved equal to a full rebuild, 2018-06 landed in pieces, change batch 2 captured by the snapshots, unit tests, source freshness reviewed, docs site with an exposure | `is_incremental()`, merge strategy, watermarks, late-arriving data, `on_schema_change`, unit tests, doc blocks, exposures |
 | 6 | Automation | Scheduled Databricks job, defined as code, that lands the next month and builds prod; GitHub Actions running `dbt build` on each pull request | Jobs and tasks, job parameters, serverless environments, idempotent landing, CI for data, secrets and forks, slim CI with `state:modified` (explained, not added) |
-| 7 | Output | Dashboard (sales by month, delivery delays, review scores); README with architecture diagram | AI/BI dashboards, presenting a project |
+| 7 | Output | AI/BI dashboard defined as code (sales by month, delivery delays, review scores), reconciled with gold; README as the project's front page, with the architecture diagram | AI/BI dashboards (datasets, widgets, filters), metric definitions, presenting a project |
+| 8 | AI agent over gold | A metrics catalog and a Python agent that answers business questions from gold; then an evaluation set that measures it. Two pull requests, see [below](#phase-8-an-ai-agent-over-gold) | Tool calling, grounding a model in a semantic layer, read-only access, evaluating an agent |
 
-**Status (8 December 2026):** phases 1 to 5b are merged; 6 is in review. The scheduled
-job is deployed with its schedule paused, `prod` (`silver`, `gold`, `snapshots`) is
-built, and 2018-07 was landed by a run of the job: bronze holds purchases through
-2018-07 and change batches 1 and 2, and the prod fact (105,401 rows) was proved equal
-to a full rebuild. Three months (2018-08 to 2018-10) wait in the `upstream` volume for
-the schedule. The warehouse build in GitHub Actions has not run yet: the repository
-secrets are not set ([AUTOMATION.md](AUTOMATION.md#what-was-run-and-what-was-not)).
+**Status (8 December 2026):** phases 1 to 6 are merged; 7 is in review. The scheduled
+job follows `main` with its schedule on (Mondays 09:00 UTC). `prod` (`silver`, `gold`,
+`snapshots`) holds purchases through 2018-07 and change batches 1 and 2; the prod fact
+(105,401 rows) was proved equal to a full rebuild. Three months (2018-08 to 2018-10)
+wait in the `upstream` volume, one for each of the next three scheduled runs; no
+scheduled run has happened yet. The dashboard is deployed as a draft and its headline
+numbers reconcile with gold ([DASHBOARD.md](DASHBOARD.md)). The warehouse build in
+GitHub Actions has still not run: the repository secrets are not set
+([AUTOMATION.md](AUTOMATION.md#what-was-run-and-what-was-not)).
 
 Phase 5 was split in two pull requests because history and incremental loading each
 change how the fact is built, and each is easier to review and to study alone. 5a
 rebuilds the fact in full with new keys; 5b then makes it incremental on top of stable
 keys. Contracts and singular tests, first planned for Phase 5, arrived in Phase 4.
+
+## Phase 8: an AI agent over gold
+
+Approved by the owner on 7 December 2026, to be built after Phase 7. The question it
+answers: can a language model give correct business answers from this warehouse, and
+how would one know?
+
+**What it adds that the project does not have yet:** a dependency outside Databricks.
+The agent calls the OpenAI API, so it needs the `openai` Python package and an
+**API key that the owner supplies** (an environment variable beside the Databricks
+ones, never committed) and it costs money per question, unlike everything else here.
+Nothing in phases 1 to 7 depends on it, and the pipeline runs the same without it.
+
+Delivered in two pull requests:
+
+| PR | Delivers |
+|----|----------|
+| 8a: catalog and agent | A **metrics catalog**: a YAML file with, for each metric (revenue, average order value, late-delivery rate, average review score and so on), its definition, formula, grain and the gold table it is computed from. The dashboard's definitions in [DASHBOARD.md](DASHBOARD.md#metric-definitions) are the starting point, so the agent and the dashboard cannot disagree on what "revenue" means. A **Python agent** using the OpenAI API with two tools: `run_sql`, which runs a read-only query on the gold schema through the SQL warehouse, and `search_docs`, which searches the dbt manifest (model and column descriptions) and the metrics catalog |
+| 8b: evaluation | A set of 30 to 50 business questions, each with an answer verified by a SQL query on gold, and a script, run on demand, that puts the questions to the agent and reports accuracy, cost and latency |
+
+Decided by the owner:
+
+- **Read-only, gold only.** `run_sql` reads gold and changes nothing.
+- **The evaluation is run on demand, not in CI.** It costs API calls and warehouse
+  time, and a model's answers vary between runs, so it is a measurement, not a gate.
+
+Proposed here, for the owner to confirm when Phase 8 starts:
+
+- **How read-only is enforced** is to be decided and tested in 8a: a token limited to
+  `SELECT` on the schema, a check that the statement is a single `select`, or both. A
+  check in Python alone is not a security boundary.
+- **Answers should be checkable**: the agent returns the SQL it ran with its answer.
+- **Expected answers go stale.** The scheduled job lands a month every Monday until
+  2018-10, so an expected value should be the result of its verifying SQL at
+  evaluation time, not a number typed into a file.
 
 ## Working agreement
 
