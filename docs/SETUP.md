@@ -410,6 +410,31 @@ restriction.
 
 Listing, creating, updating and trashing a dashboard worked with the same token.
 
+## 13. Optional: an OpenAI API key for the agent
+
+Only the agent ([AGENT.md](AGENT.md)) needs this. The pipeline, the tests and the
+dashboard run the same without it. Unlike everything above, **it costs money**: each
+question is a few requests to a paid API.
+
+- [ ] Create an API key in your OpenAI account, in a project with a low spending
+      limit. The click path is not described here: it was not walked through when
+      this was written.
+- [ ] In `.env`, fill in `OPENAI_API_KEY=` (the name is already in `.env.example`).
+      Never put the key anywhere else.
+- [ ] Load the variables (`. .\scripts\load-env.ps1`), make sure dbt has written its
+      manifest once (`dbt parse`), and ask something:
+
+```powershell
+python -m agent "What was the revenue of 2017?"
+```
+
+Optional variables, both explained in [AGENT.md](AGENT.md): `OPENAI_MODEL` picks
+another model, and `DATABRICKS_AGENT_TOKEN` gives the agent a Databricks token of its
+own that can only read.
+
+Why a key in the environment and nowhere else: the same reason as the Databricks
+token. The repository is public, and a key in a tracked file is a key published.
+
 ---
 
 ## What to report back

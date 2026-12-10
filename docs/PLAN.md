@@ -105,6 +105,11 @@ numbers reconcile with gold ([DASHBOARD.md](DASHBOARD.md)). The warehouse build 
 GitHub Actions has still not run: the repository secrets are not set
 ([AUTOMATION.md](AUTOMATION.md#what-was-run-and-what-was-not)).
 
+**Since then (10 December 2026):** Phase 7 is merged. Phase 8a (the metrics catalog
+and the agent) is in review: its tools were run on the warehouse, but the agent has
+not been run against the OpenAI API, because no key was available to the build
+([AGENT.md](AGENT.md#what-was-run-and-what-was-not)). 8b has not started.
+
 Phase 5 was split in two pull requests because history and incremental loading each
 change how the fact is built, and each is easier to review and to study alone. 5a
 rebuilds the fact in full with new keys; 5b then makes it incremental on top of stable
@@ -139,8 +144,15 @@ Proposed here, for the owner to confirm when Phase 8 starts:
 
 - **How read-only is enforced** is to be decided and tested in 8a: a token limited to
   `SELECT` on the schema, a check that the statement is a single `select`, or both. A
-  check in Python alone is not a security boundary.
+  check in Python alone is not a security boundary. *As built in 8a:* the check in
+  Python, plus a place to plug in a token that can only read
+  (`DATABRICKS_AGENT_TOKEN`). No such token was created, so today the agent connects
+  with the owner's read-write token and the check is all there is
+  ([AGENT.md](AGENT.md#read-only-what-is-enforced-and-what-is-not)).
 - **Answers should be checkable**: the agent returns the SQL it ran with its answer.
+- **Search or the whole catalog in the prompt** is not assumed: the agent has both
+  modes (`--context search` and `--context full`) so that 8b can measure which gives
+  better answers at what cost.
 - **Expected answers go stale.** The scheduled job lands a month every Monday until
   2018-10, so an expected value should be the result of its verifying SQL at
   evaluation time, not a number typed into a file.
